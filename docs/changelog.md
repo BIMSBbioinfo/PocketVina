@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.8
+
+### Fixed
+
+- The *Across proteins* line of an `Atlas.show()` page gives the shared rank of a tie block, as the rest of the page
+  and the Atlas website do: a protein whose Vina score other proteins share is *tied 83rd of 18,713 docked proteins
+  for this compound (22 proteins tie)*, not *#86*. The count follows the rank where the drug's page holds the whole
+  block; the page reads only the drug's best targets, so where the block runs past them the rank stands on its own
+  (*tied 172nd of 18,713 docked proteins for this compound*).
+
 ## 0.4.7
 
 ### Added

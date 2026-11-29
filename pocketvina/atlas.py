@@ -1340,11 +1340,13 @@ class Atlas:
                     pockets.append({"rank": k, "pdbqt": _text(block),
                                     "modes": [[_num(m.affinity), _num(m.rmsd_lb), _num(m.rmsd_ub)] for m in modes]})
             rank, tied = rank_of.get(row["cidx"], (None, None))
+            # as on the site, not for an entry's own run (the drug page ranks the drug's runs). acrossTie: how many
+            # proteins share the rank, 0 where the drug's page cannot count them (_across), None where none ties
+            place, place_tie = across if row["cidx"] in canonical else (None, None)
             items.append({"lig": int(row["cidx"]), "vina": _num(row["vina"]), "pocket": int(row["pocket"]),
                           "mode": int(row["mode"]), "le": _num(row["le"], 3), "rank": rank,
                           "tie": tied if tied and tied > 1 else None,  # how many drugs share the rank
-                          # as on the site, not for an entry's own run (the drug page ranks the drug's runs)
-                          "across": across if row["cidx"] in canonical else None,
+                          "across": place, "acrossTie": place_tie,
                           "sdf": _text(top) if top else None, "pockets": pockets, "pb": _pb(row, checks, statuses),
                           "topValues": _chembl_cells(_with_salt_forms(row, uniprot, strict), info.chembl_id, records,
                                                      strict)})
@@ -1664,21 +1666,34 @@ def _ranks(scores: List) -> List[Tuple[int, int]]:
     return out
 
 
-def _across(compound: dict, uniprot: str) -> Optional[list]:
-    """[rank of the protein among the drug's docked proteins (best first), their number] from the drug's page
-    (compounds/<PVL>.json: its best targets); [None, their number, the number of best targets] if the protein is not
-    among them (the page then says so, as the site does). The drug's page holds only its best targets, so ties are
-    not counted here: the sentence keeps the site's "#1 of N" wording."""
+def _across(compound: dict, uniprot: str) -> Tuple[Optional[list], Optional[int]]:
+    """The protein's place among the drug's docked proteins, as a page row carries it (``across``, ``acrossTie``):
+    ([rank (best first), their number], how many proteins share that rank), from the drug's page
+    (compounds/<PVL>.json: its best targets). Proteins with the same Vina score share the smallest rank of their
+    block (``_ranks``), as the protein page's own rank and the Atlas site do. ([None, their number, the number of
+    best targets], None) if the protein is not among them (the page then says so, as the site does).
+
+    The page holds only the drug's best targets, so a tie block that reaches the last listed row may run past it:
+    the rank stays exact (a listed protein's block starts at or before its own row), but how many tie is unknown,
+    and the count is then 0: the page says "tied 172nd" and leaves the number of tied proteins out."""
     columns = {name: i for i, name in enumerate(compound.get("columns") or [])}
     if "uniprot" not in columns or "vina" not in columns:
-        return None
+        return None, None
     vina = columns["vina"]
     rows = sorted(compound.get("rows") or [], key=lambda r: (r[vina] is None, r[vina] or 0))
-    rank = next((n for n, r in enumerate(rows, 1) if r[columns["uniprot"]] == uniprot), None)
+    at = next((n for n, r in enumerate(rows) if r[columns["uniprot"]] == uniprot), None)
     total = int(compound.get("n_targets") or len(rows))
-    if rank is None:
-        return [None, total, len(rows)] if total > len(rows) else None
-    return [rank, total] if total > 1 else None
+    if at is None:
+        return ([None, total, len(rows)], None) if total > len(rows) else (None, None)
+    if total <= 1:
+        return None, None
+    if rows[at][vina] is None:  # no score: such a row sorts after every score and shares its rank with no one
+        return [at + 1, total], None
+    rank, tied = _ranks([r[vina] for r in rows])[at]
+    if tied < 2:
+        return [rank, total], None
+    cut = rank + tied - 1 >= len(rows) and total > len(rows)  # the block reaches the last row the page has
+    return [rank, total], 0 if cut else tied
 
 
 _ID_TIPS = {
