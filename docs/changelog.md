@@ -1,5 +1,14 @@
 # Changelog
 
+## Not released yet
+
+### Fixed
+
+- `pockets_dir` in a `--config` TOML file for `pocketvina dock` is handled like the other path options: a relative
+  value is resolved against the config file's folder, not the working directory, and `~` is expanded. A relative or
+  `~` path failed with "Directory ... does not exist", and a value that is not a string ended in a traceback
+  instead of a config error.
+
 ## 0.4.8
 
 ### Fixed
