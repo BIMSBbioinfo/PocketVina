@@ -854,7 +854,8 @@ def test_page_text_says_highest_affinity():
 
 def test_page_says_how_many_tie_and_takes_the_percentile_from_the_midrank():
     """The page writes the tie next to a rank — "(3 tie)" in Top hits and in Selected pair, "tied 1st" and how many
-    proteins tie in Across proteins — and takes the "top x%" from the midrank, the middle of the tie block. Every
+    proteins tie in Across proteins, which says only the shared rank where it sees a tie it cannot count
+    (``acrossTie`` 0) — and takes the "top x%" from the midrank, the middle of the tie block. Every
     number of a text follows that text: a rank and its tie separate thousands wherever a rank is shown (the "#"
     cell, the rank line) on both kinds of page, while the Across-proteins sentence follows ``across[1]``, which only
     an Atlas page separates (``intIf``); an ordinal keeps the rule for the teens ("11th", not "11st"). These are the
@@ -874,6 +875,11 @@ def test_page_says_how_many_tie_and_takes_the_percentile_from_the_midrank():
     for part in ("${r.rank == null ? '–' : `${int(r.rank)}${tieNote(r.tie)}`}",     # the # cell: separated
                  " · rank ${int(r.rank)}${tieNote(r.tie)} of ${int(P.n)}",          # the rank line: the same
                  "tied ${ordinal(r.across[0], !!P.info)}", " (${intIf(tied, !!P.info)} proteins tie)",
+                 # the three forms of Across proteins: a counted tie block, a tie the page cannot count (acrossTie 0,
+                 # an Atlas page whose block runs past the drug's best targets) and no tie at all
+                 "const shares = r.across && r.across[0] != null && r.acrossTie != null;",
+                 "const tied = shares && r.acrossTie > 1 ? r.acrossTie : 0;",
+                 "shares ? `tied ${ordinal(r.across[0], !!P.info)}` : `#${r.across[0]}`",
                  "“(N tie)” says how many share it. ",       # the note explains the form, never a value
                  "ties = P.rows.some(r => r.tie > 1)"):      # ... and is drawn only where a listed row ties
         assert part in js, part
@@ -881,7 +887,8 @@ def test_page_says_how_many_tie_and_takes_the_percentile_from_the_midrank():
     assert re.search(r"r\.rank\s*\+\s*\(\s*r\.tie\s*>\s*1\s*\?\s*\(\s*r\.tie\s*-\s*1\s*\)\s*/\s*2\s*:\s*0\s*\)", js)
     # a rank is never written raw beside its tie (the "#" cell did that until 0.4.7), the Across tie never ignores
     # the page kind, and the note never quotes a tie of its own
-    for gone in ("${r.rank}${", "(${int(tied)} proteins tie)", "“(3 tie)”"):
+    for gone in ("${r.rank}${", "(${int(tied)} proteins tie)", "“(3 tie)”",
+                 "const tied = r.across &&"):   # the tie and "does it tie at all" are read apart now
         assert gone not in js, gone
 
 

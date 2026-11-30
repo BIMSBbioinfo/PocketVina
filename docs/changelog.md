@@ -4,8 +4,20 @@
 
 ### Fixed
 
-- `pockets_dir` in a `--config` TOML file for `pocketvina dock` is now resolved relative to the config file's folder
-  like the other path options, and non-string values are rejected with a config error.
+- `pockets_dir` in a `--config` TOML file for `pocketvina dock` is handled like the other path options: a relative
+  value is resolved against the config file's folder, not the working directory, and `~` is expanded. A relative or
+  `~` path failed with "Directory ... does not exist", and a value that is not a string ended in a traceback
+  instead of a config error.
+
+## 0.4.8
+
+### Fixed
+
+- The *Across proteins* line of an `Atlas.show()` page gives the shared rank of a tie block, as the rest of the page
+  and the Atlas website do: a protein whose Vina score other proteins share is *tied 83rd of 18,713 docked proteins
+  for this compound (22 proteins tie)*, not *#86*. The count follows the rank where the drug's page holds the whole
+  block; the page reads only the drug's best targets, so where the block runs past them the rank stands on its own
+  (*tied 172nd of 18,713 docked proteins for this compound*).
 
 ## 0.4.7
 

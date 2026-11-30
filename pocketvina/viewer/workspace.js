@@ -58,8 +58,9 @@
   const ordinal = (n, sep = true) => `${intIf(n, sep)}${n % 100 > 10 && n % 100 < 14 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th'}`;
   // Vina writes one decimal, so many ligands (or proteins) share a score: they share the smallest rank of their
   // block (1, 1, 1, then 4) and the page says how many tie (r.tie, r.acrossTie of workspace.py and atlas.py; a row
-  // with no tie reads as before, and an Atlas page has no r.acrossTie: its Across proteins line is the release's own
-  // order of the drug's targets)
+  // with no tie reads as before). r.acrossTie 0: the row's proteins tie but the page cannot count them - an Atlas
+  // page holds only the drug's best targets, so a tie block that reaches the last of them may run past it, and the
+  // Across proteins line then gives the shared rank without the "(N proteins tie)" of a counted block
   const tieNote = (n, sep = true) => (n > 1 ? ` (${intIf(n, sep)} tie)` : '');
   const pad2 = m => String(m).padStart(2, '0');
   const byNum = (a, b) => a - b;
@@ -500,9 +501,11 @@
     const note = S.view === 'modes' && m ? `${fmt(m[0])} kcal/mol${m[0] >= 0 ? ' (no favourable pose)' : ''} · RMSD to mode 1: ${fmt(m[1], 2)}–${fmt(m[2], 2)} Å`
       : `pocket ${r.pocket} · the pair's highest-affinity pose`;
     // an Atlas page (P.info) in the site's words: "drugs on", "compound", and a line when the protein is outside the drug's best targets.
-    // Proteins with the same score share a rank: the protein "is tied 1st", and the sentence ends with how many tie
-    const tied = r.across && r.across[0] != null && r.acrossTie > 1 ? r.acrossTie : 0;
-    const place = !r.across ? '' : tied ? `tied ${ordinal(r.across[0], !!P.info)}` : `#${r.across[0]}`;
+    // Proteins with the same score share a rank: the protein "is tied 1st", and the sentence ends with how many
+    // tie - except where the page sees the tie but cannot count it (r.acrossTie 0), when it ends after the rank
+    const shares = r.across && r.across[0] != null && r.acrossTie != null;   // the protein shares its rank
+    const tied = shares && r.acrossTie > 1 ? r.acrossTie : 0;                // how many tie, 0 when not known
+    const place = !r.across ? '' : shares ? `tied ${ordinal(r.across[0], !!P.info)}` : `#${r.across[0]}`;
     const across = r.across ? `<dt>Across proteins</dt><dd>${esc(protName(P))} is ${r.across[0] == null ? `not among the top ${int(r.across[2])} of ${int(r.across[1])}`
       : `${place} of ${P.info ? int(r.across[1]) : r.across[1]}`} docked proteins for this ${P.info ? 'compound' : 'ligand'}`
       + `${tied ? ` (${intIf(tied, !!P.info)} proteins tie)` : ''}</dd>` : '';
