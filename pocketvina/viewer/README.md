@@ -44,8 +44,10 @@ protein, and how many proteins share its rank among them (Vina writes one decima
 page writes them next to the rank, "(3 tie)" and "tied 1st … (479 proteins tie)", and takes the "top x%" from the
 middle of the tie block. On an Atlas page `acrossTie` can be `0`: the drug's page holds only its best targets, so a
 tie block that reaches the last of them may run past it — the rank is still the shared one, and the *Across proteins*
-line stops there, without "(N proteins tie)". Where a field is null or missing — a rank nothing ties with — the rank
-reads as it did before as well.
+line stops there, without "(N proteins tie)" and with a note under it saying why no number follows. The last listed
+row is such a block even where the page sees the protein alone with its score: the protein after it, which the page
+does not hold, may share it. Where a field is null or missing — a rank nothing ties with — the rank reads as it did
+before as well.
 
 Licences:
 

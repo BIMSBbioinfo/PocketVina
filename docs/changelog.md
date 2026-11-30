@@ -1,9 +1,21 @@
 # Changelog
 
-## Not released yet
+## 0.4.9
+
+### Added
+
+- Where the *Across proteins* line of an `Atlas.show()` page gives a shared rank without saying how many proteins
+  tie, a note under it says why: the drug's page holds only its best targets, and the tie reaches the last of them.
+  Every drug page of a release ends in such a block, so the note is not rare: about one in seven of the proteins a
+  drug page ranks sits in it.
 
 ### Fixed
 
+- The *Across proteins* line of an `Atlas.show()` page no longer says that the last protein a drug's page lists
+  ties with no other (*#200*): the page cannot see past its last row, so the line gives the shared rank without a
+  count, as it already did for a block cut at its end.
+- In the page of `Results.show()` and `Atlas.show()` in a window as narrow as a phone's, the 3D view no longer
+  keeps an empty light box. It stood where the browser left the legend's mirror image unpainted.
 - `pockets_dir` in a `--config` TOML file for `pocketvina dock` is handled like the other path options: a relative
   value is resolved against the config file's folder, not the working directory, and `~` is expanded. A relative or
   `~` path failed with "Directory ... does not exist", and a value that is not a string ended in a traceback
