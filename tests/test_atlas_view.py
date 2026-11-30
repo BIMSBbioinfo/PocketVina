@@ -658,7 +658,8 @@ def test_across_proteins():
     ([rank, number of docked proteins], how many proteins share the rank); outside them
     ([None, number, number of best targets], None)."""
     page = {"columns": ["uniprot", "vina"], "rows": [["P2", -9.0], ["P1", -10.0]], "n_targets": 500}
-    assert _across(page, "P1") == ([1, 500], None) and _across(page, "P2") == ([2, 500], None)
+    assert _across(page, "P1") == ([1, 500], None)
+    assert _across(page, "P2") == ([2, 500], 0)   # the last listed row of a cut page: no count (the test below)
     assert _across(page, "P3") == ([None, 500, 2], None)
     assert _across(dict(page, n_targets=2), "P3") == (None, None)
     assert _across(dict(page, n_targets=1), "P1") == (None, None)
@@ -669,7 +670,7 @@ def test_across_proteins_shares_the_rank_of_a_tie_block():
     """Proteins with the same Vina score share the smallest rank of their block, as the pair line, the protein page's
     own rank (_ranks) and the Atlas site do, and the next rank skips the block. How many tie follows the rank where
     the drug's page holds the whole block."""
-    rows = [["P1", -10.0], ["P2", -9.0], ["P3", -9.0], ["P4", -9.0], ["P5", -8.0]]
+    rows = [["P1", -10.0], ["P2", -9.0], ["P3", -9.0], ["P4", -9.0], ["P5", -8.0], ["P6", -7.0]]
     page = {"columns": ["uniprot", "vina"], "rows": rows, "n_targets": 500}
     assert _across(page, "P1") == ([1, 500], None)          # nothing shares its score
     assert all(_across(page, p) == ([2, 500], 3) for p in ("P2", "P3", "P4"))
@@ -689,6 +690,20 @@ def test_across_proteins_leaves_out_a_count_it_cannot_know():
     assert _across(cut, "P1") == ([1, 500], None)                 # its block ends before the last listed row
     assert _across({"columns": cols, "rows": full, "n_targets": 500}, "P2") == ([2, 500], 4)   # the same rank
     assert _across({"columns": cols, "rows": full[:3], "n_targets": 3}, "P2") == ([2, 3], 2)   # nothing cut
+
+
+def test_across_proteins_does_not_claim_the_last_listed_row_ties_with_no_one():
+    """A block that begins at the last listed row is cut like any other: the page sees the protein alone with its
+    score, but the protein after it, which the page does not hold, may share it. Such a row gets the shared rank
+    without a count (0) — the page says "tied 200th" and no number — not the "#200" of a protein that ties with
+    none. Where nothing is cut the page knows it really ties with none, and the count stays None."""
+    cols = ["uniprot", "vina"]
+    rows = [["P1", -10.0], ["P2", -9.0], ["P3", -8.0]]
+    cut = {"columns": cols, "rows": rows, "n_targets": 500}       # 3 of the drug's 500 docked proteins
+    assert _across(cut, "P3") == ([3, 500], 0)                    # the last listed row: the block may run past it
+    assert _across(cut, "P1") == ([1, 500], None) and _across(cut, "P2") == ([2, 500], None)
+    whole = {"columns": cols, "rows": rows, "n_targets": 3}       # the page holds every docked protein
+    assert _across(whole, "P3") == ([3, 3], None)                 # nothing is cut: it ties with none
 
 
 def test_across_proteins_without_a_score():
@@ -720,6 +735,8 @@ def test_pair_show_across_proteins_tie(atlas, monkeypatch):
     assert listed and all(x == ([2, 500], 0) for x in listed)
     # one row more after the block: the page sees all of it and says how many tie
     assert ([2, 500], 2) in rows_of([["X1", -10.0], [ABL1, -9.0], ["X2", -9.0], ["X3", -8.0]])
+    # the protein is the last listed row, alone with its score: a block may begin there, so again no count
+    assert ([3, 500], 0) in rows_of([["X1", -10.0], ["X2", -9.0], [ABL1, -8.0]])
     # nothing ties with the protein's score
     assert ([1, 500], None) in rows_of([[ABL1, -10.0], ["X1", -9.0], ["X2", -9.0]])
 

@@ -1675,7 +1675,10 @@ def _across(compound: dict, uniprot: str) -> Tuple[Optional[list], Optional[int]
 
     The page holds only the drug's best targets, so a tie block that reaches the last listed row may run past it:
     the rank stays exact (a listed protein's block starts at or before its own row), but how many tie is unknown,
-    and the count is then 0: the page says "tied 172nd" and leaves the number of tied proteins out."""
+    and the count is then 0: the page says "tied 172nd" and leaves the number of tied proteins out. The last listed
+    row itself is such a block, even where the page sees the protein alone with its score: the next protein, which
+    the page does not have, may share it. None is left for a protein that shares its rank with no one: one on a page
+    that lists every docked protein, one above the last listed row, and one with no score at all."""
     columns = {name: i for i, name in enumerate(compound.get("columns") or [])}
     if "uniprot" not in columns or "vina" not in columns:
         return None, None
@@ -1690,10 +1693,10 @@ def _across(compound: dict, uniprot: str) -> Tuple[Optional[list], Optional[int]
     if rows[at][vina] is None:  # no score: such a row sorts after every score and shares its rank with no one
         return [at + 1, total], None
     rank, tied = _ranks([r[vina] for r in rows])[at]
-    if tied < 2:
-        return [rank, total], None
-    cut = rank + tied - 1 >= len(rows) and total > len(rows)  # the block reaches the last row the page has
-    return [rank, total], 0 if cut else tied
+    # the block reaches the last row of a page that is cut, so it may run past it: the count is not given
+    if rank + tied - 1 >= len(rows) and total > len(rows):
+        return [rank, total], 0
+    return [rank, total], tied if tied > 1 else None
 
 
 _ID_TIPS = {

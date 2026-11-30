@@ -62,7 +62,13 @@ p { margin: 0; }
 .pv-main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 16px; flex: 1; min-height: 0; }
 .pv-left { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .pv-viewer { position: relative; flex: 1; min-height: 260px; overflow: hidden; border: 1px solid var(--line); border-radius: 4px; background: var(--sec); }
-.pv-viewer iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+/* opacity below 1: where the page draws something opaque over the 3D frame (the legend, and anything else drawn
+   there), Chromium leaves a box of the same size unpainted in the frame - the mirror image of that box, reflected
+   in the middle of the view - and a light rectangle stands over the 3D view. It is the frame's WebGL drawing the
+   browser cuts out, and only at some sizes: at the width of a phone the legend's mirror image falls in the view.
+   A frame that is not quite opaque is composited on its own and is painted whole; .999 is not visible.
+   transform: translateZ(0), will-change, isolation and contain on the frame do NOT help: only the opacity does. */
+.pv-viewer iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; opacity: .999; }
 .pv-viewer iframe.pv-hidden { visibility: hidden; }
 .pv-status { position: absolute; left: 12px; top: 8px; font-size: 13px; color: var(--mut); pointer-events: none; z-index: 5; }
 /* the legend and, under it at the very bottom, the bar (Viewer.tsx, the site's round 14t): a bottom-aligned column, so a legend that
@@ -136,6 +142,7 @@ p { margin: 0; }
 .pv-search { width: 100%; min-height: 32px; border: 1px solid var(--line); border-radius: 2px; background: var(--bg); padding: 0 8px;
   font-size: 15px; margin: 8px 0; }
 .pv-note { font-size: 13px; color: var(--mut); margin: 8px 0; }
+.kv dd .pv-note { margin: 2px 0 0; }  /* a note under a line of Selected pair (Across proteins: no count), close to it */
 .pv-drug { display: flex; gap: 16px; }
 .pv-drug .pv-svg { width: 112px; height: 80px; flex: none; border: 1px solid var(--line); border-radius: 2px; background: #fff; padding: 4px; }
 .pv-drug .pv-svg img { display: block; width: 100%; height: 100%; object-fit: contain; }

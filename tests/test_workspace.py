@@ -892,6 +892,38 @@ def test_page_says_how_many_tie_and_takes_the_percentile_from_the_midrank():
         assert gone not in js, gone
 
 
+def test_the_page_says_why_a_tie_has_no_count():
+    """Where the page sees a tie among the proteins but cannot count it (``acrossTie`` 0: the drug's page holds only
+    its top docked proteins and the block reaches the last of them), the *Across proteins* line ends after the rank
+    — and a note right under it says why no number follows, the way the note under Top hits explains that table's
+    "(N tie)". It is drawn only there: a line that gives its count, a line with no tie and the line of a docking
+    run's page (never ``acrossTie`` 0) stay as they were, so a page whose count is known gets no extra text."""
+    js = (VIEWER / "workspace.js").read_text(encoding="utf-8")
+    assert "const noCount = shares && r.acrossTie === 0;" in js   # it shares the rank, and nothing counts the block
+    assert ("`${noCount ? `<div class=\"pv-note\">How many proteins tie is not known: "
+            "this ${P.info ? 'compound' : 'ligand'}’s page `" in js)
+    assert "+ `holds only its top docked proteins, and the tie reaches the last of them.</div>` : ''}</dd>`" in js
+    css = (VIEWER / "workspace.css").read_text(encoding="utf-8")
+    assert ".pv-note { font-size: 13px; color: var(--mut); margin: 8px 0; }" in css   # the note of Top hits
+    assert css.count(".kv dd .pv-note { margin: 2px 0 0; }") == 1                     # under the line, not far below
+    # the note explains the form; it never quotes a rank, a count or a number of its own
+    assert "proteins tie is not known: ${" not in js and "(0 proteins tie)" not in js
+
+
+def test_the_3d_view_is_not_cut_where_the_page_draws_over_it():
+    """The 3D view is an iframe, and Chromium leaves a box of it unpainted where the page draws something opaque
+    over the frame (the legend, and anything else drawn there): the mirror image of that box,
+    reflected in the middle of the view, stays as the frame was before it drew — at the width of a phone a light
+    rectangle over the 3D view, in both themes. A frame that is not quite opaque is composited on its own and is
+    painted whole, so the rule keeps ``opacity`` below 1 (not visible, and nothing moves). What a browser draws is
+    checked outside this suite."""
+    css = (VIEWER / "workspace.css").read_text(encoding="utf-8")
+    assert (".pv-viewer iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; "
+            "opacity: .999; }") in css
+    assert ".pv-viewer iframe.pv-hidden { visibility: hidden; }" in css   # how the frame is hidden, as before
+    assert "@media (max-width: 800px) {" in css and ".pv-viewer { height: min(60vh, 420px); flex: none; }" in css
+
+
 def test_page_links_to_the_feedback_form_in_a_new_tab():
     """The page's top bar carries one "Feedback" link to the form the Atlas site links to as well, opened in a new
     tab. It must stay a plain link: an embedded form would phone out and would not work in a notebook, where the page

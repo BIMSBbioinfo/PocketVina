@@ -368,7 +368,7 @@ def test_dock_config_file(tmp_path, example_dir, fake_engine_env, stubs):
              'posebusters = "yes"\n': "not a valid value",
              # a path is a string (click.Path would os.stat() the number as a file descriptor, then crash)
              'out = 5\n': "not a valid value", 'smiles_file = 1\n': "not a valid value",
-             'tmp_dir = 1.5\n': "not a valid value",
+             'tmp_dir = 1.5\n': "not a valid value", 'pockets_dir = 5\n': "not a valid value",
              'seed = 2026-10-28\n': "not a valid value", '[dock]\nseed = 1\n': "unknown key 'dock'",
              'proteins = "missing.txt"\n': "does not exist", 'top_pockets = \n': "not valid TOML"}
     base = run_toml.read_text()
@@ -384,6 +384,22 @@ def test_dock_config_file(tmp_path, example_dir, fake_engine_env, stubs):
     run_toml.write_bytes(base.encode() + b'p2rank_model = "\xff"\n')  # not UTF-8 (tomllib: UnicodeDecodeError)
     result = invoke("dock", "--config", run_toml)
     assert result.exit_code == cli.EXIT_USAGE and "not valid TOML" in result.output, result.output
+
+
+@needs_toml
+def test_dock_config_file_pockets_dir(tmp_path, example_dir, monkeypatch):
+    """pockets_dir in --config is resolved relative to the TOML file's folder, not the working directory."""
+    plist, smiles = inputs(tmp_path, example_dir)
+    pockets = plist.parent / "pockets"
+    pockets.mkdir()
+    run_toml = plist.parent / "run.toml"
+    run_toml.write_text(f'proteins = "{plist.name}"\nligands = "{smiles.name}"\nout = "../results"\n'
+                        'pockets_dir = "pockets"\n')
+    seen = []
+    monkeypatch.setattr(pipeline, "run_atlas", lambda pv, force=False: seen.append(pv.config))
+    monkeypatch.chdir(tmp_path)
+    result = invoke("dock", "--config", run_toml)
+    assert result.exit_code == cli.EXIT_NOTHING and seen[-1].pockets_dir == str(pockets), result.output
 
 
 def test_dock_ctrl_c_exits_with_130(tmp_path, example_dir, monkeypatch):

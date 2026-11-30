@@ -58,7 +58,7 @@
   const ordinal = (n, sep = true) => `${intIf(n, sep)}${n % 100 > 10 && n % 100 < 14 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th'}`;
   // Vina writes one decimal, so many ligands (or proteins) share a score: they share the smallest rank of their
   // block (1, 1, 1, then 4) and the page says how many tie (r.tie, r.acrossTie of workspace.py and atlas.py; a row
-  // with no tie reads as before). r.acrossTie 0: the row's proteins tie but the page cannot count them - an Atlas
+  // with no tie reads as before). r.acrossTie 0: the page cannot count the proteins of the row's rank - an Atlas
   // page holds only the drug's best targets, so a tie block that reaches the last of them may run past it, and the
   // Across proteins line then gives the shared rank without the "(N proteins tie)" of a counted block
   const tieNote = (n, sep = true) => (n > 1 ? ` (${intIf(n, sep)} tie)` : '');
@@ -506,9 +506,15 @@
     const shares = r.across && r.across[0] != null && r.acrossTie != null;   // the protein shares its rank
     const tied = shares && r.acrossTie > 1 ? r.acrossTie : 0;                // how many tie, 0 when not known
     const place = !r.across ? '' : shares ? `tied ${ordinal(r.across[0], !!P.info)}` : `#${r.across[0]}`;
+    // where the page sees the tie but cannot count it (r.acrossTie 0), a note under the line says why no number
+    // follows it, as the note under Top hits explains that table's "(N tie)". A line whose count is known, and a
+    // line with no tie, get no note.
+    const noCount = shares && r.acrossTie === 0;
     const across = r.across ? `<dt>Across proteins</dt><dd>${esc(protName(P))} is ${r.across[0] == null ? `not among the top ${int(r.across[2])} of ${int(r.across[1])}`
       : `${place} of ${P.info ? int(r.across[1]) : r.across[1]}`} docked proteins for this ${P.info ? 'compound' : 'ligand'}`
-      + `${tied ? ` (${intIf(tied, !!P.info)} proteins tie)` : ''}</dd>` : '';
+      + `${tied ? ` (${intIf(tied, !!P.info)} proteins tie)` : ''}`
+      + `${noCount ? `<div class="pv-note">How many proteins tie is not known: this ${P.info ? 'compound' : 'ligand'}’s page `
+        + `holds only its top docked proteins, and the tie reaches the last of them.</div>` : ''}</dd>` : '';
     return `<div role="tabpanel" aria-label="Selected pair"><div class="pv-drug" data-pair-drug><div class="pv-svg">${L.svg ? `<img alt="2D structure of ${esc(L.id)}" src="data:image/svg+xml;charset=utf-8,${encodeURIComponent(L.svg)}">` : ''}</div>`
       + `<div style="min-width:0"><h3>${esc(L.id)}</h3>`
       + `<p class="small mut">Docked with PocketVina into ${P.docked.length} pocket${P.docked.length === 1 ? '' : 's'} of ${esc(protName(P))}</p></div></div>`
