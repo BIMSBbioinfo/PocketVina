@@ -642,6 +642,36 @@ def _digest(path):
 
 
 @pytest.mark.gpu
+def test_real_engine_large_search_and_old_cache(tmp_path, monkeypatch, job, repo_root):
+    """A stale source tree cannot seed the new cache. Then exercise the first padded grid and a warm reload."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    legacy = ("Kernel1_Opt.bin", "Kernel2_Opt.bin")
+    for name in legacy:
+        (cache / name).write_bytes(b"legacy")
+    monkeypatch.setenv("POCKETVINA_KERNEL_CACHE", str(cache))
+    sources = tmp_path / "sources"
+    shutil.copytree(repo_root / "pocketvina/OpenCL", sources / "OpenCL")
+    kernel = sources / "OpenCL/src/kernels/kernel2.cl"
+    kernel.write_bytes(kernel.read_bytes().replace(b"kernel2_single(", b"kernel2("))
+    monkeypatch.setenv("POCKETVINA_KERNEL_SRC", str(sources))
+    bad, _ = _run_job(tmp_path, job, out="bad", work="work_bad", timeout=900)
+    assert not bad.ok and "do not match this engine" in bad.log_tail
+    assert set(os.listdir(cache)) == set(legacy)
+
+    monkeypatch.setenv("POCKETVINA_KERNEL_SRC", engine.PACKAGE_DIR)
+    for count in (16385, 20000):
+        job["thread"] = count
+        out = str(count)
+        result, _ = _run_job(tmp_path, job, out=out, work=f"work_{out}", timeout=900)
+        assert result.ok, result.log_tail
+        poses = collect_outputs(tmp_path / out, job["receptor"], 1, STEMS)
+        assert all(poses[stem] for stem in STEMS)
+        assert all((cache / name).is_file() for name in engine.KERNEL_FILES)
+    assert all((cache / name).read_bytes() == b"legacy" for name in legacy)
+
+
+@pytest.mark.gpu
 def test_real_engine_kernel_cache(tmp_path, monkeypatch, job):
     """Cold cache: the engine builds the kernels into the cache dir; warm cache: it loads them and gives the same
     poses for the same seed; neither run writes into its cwd or the package directory."""

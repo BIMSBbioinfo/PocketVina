@@ -15,6 +15,7 @@ import tarfile
 import threading
 import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
@@ -84,6 +85,7 @@ def env(tmp_path, monkeypatch):
         (tools / tool).symlink_to(found)
     monkeypatch.delenv("P2RANK_HOME", raising=False)
     monkeypatch.delenv("JAVA_HOME", raising=False)
+    monkeypatch.setitem(sys.modules, "jdk4py", None)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{tools}")
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setattr(p2rank, "PACKAGE_DIR", str(tmp_path / "pkg"))
@@ -378,6 +380,25 @@ def test_nothing_is_written_into_the_package_dir(env, release, monkeypatch):
 ])
 def test_parse_java_version(text, major):
     assert p2rank.parse_java_version(text) == major
+
+
+def test_platform_extra_java_reaches_both_launchers(env, monkeypatch, example_dir):
+    home = env / "bundled JDK"
+    monkeypatch.setitem(sys.modules, "jdk4py", SimpleNamespace(JAVA_HOME=home))
+    fake_java(home / "bin", 'openjdk version "21"')
+    fake_java(env / "bin", 'openjdk version "26"')
+    assert p2rank.check_java() == 21
+    prank = env / "bin" / "prank"
+    _exe(prank, f'test "$JAVA_HOME" = "{home}" || exit 1\n'
+         'while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; -f) f="$2"; shift;; esac; shift; done\n'
+         'echo "rank,center_x,center_y,center_z" > "$out/$(basename "$f")_predictions.csv"\n')
+    pdb = str(example_dir / "proteins" / "1fbl.pdb")
+    assert Path(pipeline.predict_pockets(pdb, env / "atlas")).is_file()
+    assert P2RankProcessor(P2RankConfig(output_dir=str(env / "files"))).run_p2rank(pdb)
+    assert "JAVA_HOME" not in os.environ
+    monkeypatch.setenv("JAVA_HOME", str(env))
+    assert p2rank.launcher_env()["JAVA_HOME"] == str(env)
+    assert p2rank.java_version() == 26
 
 
 def test_check_java(env, monkeypatch):

@@ -114,12 +114,23 @@ def visible_gpus(gpus: Sequence[GPU], visible_devices: Optional[str],
     return chosen
 
 
+def vendor_preference() -> str:
+    """OpenCL vendor requested for this process. The engine validates and selects the device."""
+    return os.environ.get("POCKETVINA_GPU_VENDOR") or "auto"
+
+
+def use_nvidia_smi() -> bool:
+    """An explicit AMD or Apple selection must ignore NVIDIA devices on the same host."""
+    return vendor_preference() in ("auto", "nvidia")
+
+
 def list_gpus() -> List[GPU]:
-    """The NVIDIA GPUs this process may use: ``nvidia-smi`` filtered by ``$CUDA_VISIBLE_DEVICES`` (see
-    ``visible_gpus``; ``$CUDA_DEVICE_ORDER`` tells how it numbers them). [] without ``nvidia-smi`` or when it fails
-    (e.g. a container with the driver's OpenCL library but not ``nvidia-smi``: the engine then uses the first GPU of
-    NVIDIA's OpenCL platform; it docks on NVIDIA GPUs only).
+    """NVIDIA GPUs available for scheduling, filtered by CUDA_VISIBLE_DEVICES.
+
+    With no NVIDIA list the engine selects its OpenCL device directly.
     """
+    if not use_nvidia_smi():
+        return []
     visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
     try:
         out = subprocess.run(list(NVIDIA_SMI_QUERY), stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -285,7 +296,7 @@ class MemorySampler:
 
     def __init__(self, pids, interval: float = MEMORY_POLL_S):
         self.pids, self.interval = pids, interval
-        self._smi = shutil.which(NVIDIA_SMI_APPS[0]) is not None
+        self._smi = use_nvidia_smi() and shutil.which(NVIDIA_SMI_APPS[0]) is not None
         self._records: List[dict] = []
         self._lock = threading.Lock()
         self._stop = threading.Event()

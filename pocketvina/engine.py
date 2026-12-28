@@ -46,6 +46,7 @@ import time
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 
+from . import gpu
 from .pdbqt import engine_output_name
 
 logger = logging.getLogger(__name__)
@@ -54,7 +55,7 @@ PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 ENGINE_NAME = "PocketVina-GPU"  # the binary in the package directory
 ENGINE_COMMAND = "pocketvina-engine"  # an installed engine: `make install` (<prefix>/bin), the conda package
 INSTALLED_KERNEL_DIR = os.path.join("share", "pocketvina")  # its kernel sources, relative to <prefix>
-KERNEL_FILES = ("Kernel1_Opt.bin", "Kernel2_Opt.bin")
+KERNEL_FILES = ("Kernel1_single.bin", "Kernel2_single.bin")
 KERNEL_SOURCE_DIRS = ("OpenCL/src/kernels", "OpenCL/inc")  # relative to $POCKETVINA_KERNEL_SRC
 MIN_THREAD = 1000  # the engine rejects fewer
 LOG_TAIL_CHARS = 4000
@@ -213,17 +214,17 @@ def kernel_cache_dir(visible_devices=_THIS_PROCESS) -> str:
 
 
 def kernel_cache_key(visible_devices=_THIS_PROCESS) -> str:
-    """16 hex digits of sha256 over the engine binary, the kernel sources and the GPU name/driver (``nvidia-smi``) of
-    the GPU an engine with ``CUDA_VISIBLE_DEVICES=visible_devices`` uses (None: unset; default: this process's).
+    """Hash the engine, kernel sources, vendor preference and available NVIDIA device/driver information.
 
-    Kernels built for another GPU model, driver or kernel source are then never offered to the engine (it would also
-    reject them and rebuild, but caches for different GPUs sharing a home directory would keep replacing each other).
+    A change of vendor gets a separate cache even on hosts without nvidia-smi. The OpenCL driver checks
+    compatibility when loading a cached program and the engine rebuilds rejected binaries.
     """
     if visible_devices is _THIS_PROCESS:
         visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
     h = hashlib.sha256()
+    identity = _gpu_identity(visible_devices) if gpu.use_nvidia_smi() else ()
     for part in (_file_sha256(engine_path()), _tree_sha256(kernel_source_dir(), KERNEL_SOURCE_DIRS),
-                 *_gpu_identity(visible_devices)):
+                 gpu.vendor_preference(), *identity):
         h.update(part.encode("utf-8", "surrogateescape") + b"\0")
     return h.hexdigest()[:16]
 
@@ -484,7 +485,28 @@ def run_engine(config_path, *, cwd, env_extra=None, log_path=None, timeout=None)
     if log_path is not None:
         log_path = os.path.abspath(os.fspath(log_path))
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
-    env = engine_env(env_extra)
+    return _run_opencl(cmd, cwd, engine_env(env_extra), log_path, timeout)
+
+
+def check_gpu() -> str:
+    """Device and queue diagnostics from the same OpenCL setup as docking. Raise RuntimeError on failure."""
+    exe = engine_path()
+    with tempfile.TemporaryDirectory(prefix="pocketvina_gpu_") as cwd:
+        check = _run_opencl([exe, "--check-gpu"], cwd, engine_env(), None, 60)
+    if check.timed_out:
+        raise RuntimeError("OpenCL GPU check timed out after 60 seconds.")
+    detail = check.log_tail.strip()
+    if not check.ok:
+        if NO_PLATFORM_ERROR in detail:
+            detail += "\nNo OpenCL platform found. Check the GPU driver and run `clinfo -l` on Linux."
+        raise RuntimeError(f"OpenCL GPU check failed ({exe}): {detail or check.returncode}")
+    if "OpenCL queue ready" not in detail:
+        raise RuntimeError(f"{exe} did not confirm an OpenCL queue. Check the engine version.")
+    return detail
+
+
+def _run_opencl(cmd: list, cwd: str, env: Dict[str, str], log_path: Optional[str], timeout: Optional[float]) \
+        -> EngineResult:
     result = _run(cmd, cwd, env, log_path, timeout)
     vendors = env.get(OCL_VENDORS_ENV)
     if vendors and _no_platform(result):

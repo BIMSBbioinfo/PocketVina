@@ -15,7 +15,7 @@ RUN echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/80-retries && \
     echo "deb http://de.archive.ubuntu.com/ubuntu/ jammy-updates main restricted universe multiverse" >> /etc/apt/sources.list && \
     echo "deb http://de.archive.ubuntu.com/ubuntu/ jammy-security main restricted universe multiverse" >> /etc/apt/sources.list
 
-# Python 3.10 (Ubuntu 22.04's own), Java 17 for P2Rank, the OpenCL ICD loader and headers, and build tools for
+# Python 3.10 (Ubuntu 22.04's own), the OpenCL ICD loader and headers, and build tools for
 # rebuilding the engine in a container (the image holds no engine sources: `make -C pocketvina` in a checkout
 # mounted into it, with that checkout's Boost)
 RUN apt-get update && \
@@ -28,7 +28,6 @@ RUN apt-get update && \
         wget \
         build-essential \
         cmake \
-        openjdk-17-jdk \
         libopenblas-dev \
         ocl-icd-opencl-dev \
         ocl-icd-libopencl1 \
@@ -56,6 +55,9 @@ COPY pyproject.toml setup.py MANIFEST.in README.md LICENSE /src/
 COPY pocketvina/*.py pocketvina/PocketVina-GPU /src/pocketvina/
 COPY pocketvina/io/ /src/pocketvina/io/
 COPY pocketvina/OpenCL/ /src/pocketvina/OpenCL/
+COPY LICENSES/*_LICENSE /src/LICENSES/
+COPY pocketvina/viewer/*.js pocketvina/viewer/*.css pocketvina/viewer/README.md /src/pocketvina/viewer/
+COPY pocketvina/viewer/molstar-pv-5.13.1/ /src/pocketvina/viewer/molstar-pv-5.13.1/
 RUN python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /wheels /src
 
 FROM base
@@ -67,7 +69,7 @@ RUN python3 -m pip install --no-cache-dir --ignore-installed blinker && \
     rm -rf /wheels && \
     pocketvina --version
 
-# P2Rank where every user of the container finds it (P2Rank writes nothing into its folder)
+# The wheel installs Java 21. Put P2Rank where every user of the container finds it (P2Rank writes nothing into its folder)
 RUN pocketvina setup p2rank --dir /opt/pocketvina
 ENV P2RANK_HOME=/opt/pocketvina/p2rank-2.5.1
 

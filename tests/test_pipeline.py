@@ -29,7 +29,7 @@ import pytest
 from rdkit import Chem
 
 import fake_engine as fe
-from pocketvina import PocketVinaConfig, PocketVinaGPU, gpu, pipeline, workspace
+from pocketvina import PocketVinaConfig, PocketVinaGPU, gpu, p2rank, pipeline, workspace
 from pocketvina import main as pv_main
 from pocketvina.io import sas, tables
 from pocketvina.io.posefile import Reader
@@ -1692,8 +1692,8 @@ def test_receptor_pdbqt_in_a_child_process(tmp_path, example_dir, monkeypatch, c
     assert caplog.text.count("converting it here") == 1
 
 
-needs_p2rank =pytest.mark.skipif(os.environ.get("POCKETVINA_P2RANK_TESTS") != "1" or shutil.which("java") is None,
-                                  reason="runs P2Rank (Java): set POCKETVINA_P2RANK_TESTS=1")
+needs_p2rank = pytest.mark.skipif(os.environ.get("POCKETVINA_P2RANK_TESTS") != "1" or p2rank.java_command() is None,
+                                 reason="runs P2Rank (Java): set POCKETVINA_P2RANK_TESTS=1")
 
 
 @needs_p2rank

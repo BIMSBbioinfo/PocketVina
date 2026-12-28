@@ -1,6 +1,8 @@
 // Modified by the PocketVina authors.
+#define CL_USE_DEPRECATED_OPENCL_1_2_APIS
 #include <wrapcl.h>
 #include <iostream>
+#include <vector>
 
 //https://stackoverflow.com/questions/24326432/convenient-way-to-show-opencl-error-codes
 const char* getErrorString(cl_int error)
@@ -85,364 +87,147 @@ void checkErr(cl_int err) {
         std::cout << "\nErr" << err << ":" << getErrorString(err) << std::endl;
         exit(-1);
     }
-    else {
-        //printf("Success!");
-        //printf(" - ");
-    }
-    //assert(err == CL_SUCCESS);
-    fflush(stdout);
 }
 
-
-void read_file(char** program_file, size_t* program_size, std::string file_path) {
-    const char* file_path_trans = file_path.data();
+static std::string platform_info(cl_platform_id platform, cl_platform_info field) {
     size_t size;
-    char* str;
-    std::fstream f(file_path, (std::fstream::in | std::fstream::binary));
-
-    if (f.is_open())
-    {
-        size_t fileSize;
-        f.seekg(0, std::fstream::end);
-        size = fileSize = (size_t)f.tellg();
-        f.seekg(0, std::fstream::beg);
-        str = new char[size + 1];
-        if (!str)
-        {
-            f.close();
-            return;
-        }
-
-        f.read(str, fileSize);
-        f.close();
-        str[size] = '\0';
-        *program_file = str;
-        //delete[] str;
-        *program_size = size+1;
-        return;
-    }
-   printf("Error: failed to open file\n: %s", file_path.data());
+    checkErr(clGetPlatformInfo(platform, field, 0, nullptr, &size));
+    std::string value(size, '\0');
+    checkErr(clGetPlatformInfo(platform, field, size, value.data(), nullptr));
+    if (!value.empty() && value.back() == '\0') value.pop_back();
+    return value;
 }
 
-
-void read_n_file(char** program_file, size_t* program_size, std::string file_paths[], size_t num_file) {
-    for (int i = 0; i < num_file; i++) {
-        read_file(&(program_file[i]), &(program_size[i]), file_paths[i]);
-    }
+static std::string platform_vendor(cl_platform_id platform) {
+    const auto description = platform_info(platform, CL_PLATFORM_NAME) + " " +
+                             platform_info(platform, CL_PLATFORM_VENDOR);
+    if (description.find("NVIDIA") != std::string::npos) return "nvidia";
+    if (description.find("AMD") != std::string::npos ||
+        description.find("Advanced Micro Devices") != std::string::npos) return "amd";
+    if (description.find("Apple") != std::string::npos) return "apple";
+    if (description.find("Intel") != std::string::npos) return "intel";
+    return "";
 }
 
-
-void SetupPlatform(cl_platform_id** platforms, cl_int* gpu_platform) {
-    *gpu_platform = -1;
-    cl_int err;
-    cl_uint num_platform;
-    size_t size;
-    std::string nvidia = "NVIDIA";
-    std::string amd = "AMD";
-    std::string intel_cpu = "Intel(R) OpenCL";
-    std::string intel_graphic_gpu = "Intel(R) OpenCL HD Graphics";
-    err = clGetPlatformIDs(0, NULL, &num_platform); checkErr(err);
-    *platforms = (cl_platform_id*)malloc(sizeof(cl_platform_id) * (num_platform));
-    err = clGetPlatformIDs(num_platform, *platforms, NULL); checkErr(err);
-#ifdef NVIDIA_PLATFORM
-        for (int i = 0; i < num_platform; i++) {
-            err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_NAME, 0, NULL, &size); checkErr(err);
-            char* platform_name = (char*)malloc(sizeof(char) * size);
-            err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_NAME, size, platform_name, NULL); checkErr(err);
-            std::string tmp = platform_name;
-            if (tmp.find(nvidia) != std::string::npos) {
-                *gpu_platform = i;
-                printf("GPU Platform: %s", platform_name);fflush(stdout);
-#ifdef DISPLAY_ADDITION_INFO
-                err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, 0, NULL, &size); checkErr(err);
-                char* platform_version = (char*)malloc(sizeof(char) * size);
-                err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, size, platform_version, NULL); checkErr(err);
-                printf("GPU Platform %d version: %s\n", i, platform_version);
-                free(platform_version);
-#endif
-                break;
-            }
-        }
-        if(*gpu_platform==-1){
-            printf("Cannot find any NVIDIA platform\n");fflush(stdout);
-            exit(-1);
-        }
-#elif AMD_PLATFORM
-        for (int i = 0; i < num_platform; i++) {
-            err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_NAME, 0, NULL, &size); checkErr(err);
-            char* platform_name = (char*)malloc(sizeof(char) * size);
-            err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_NAME, size, platform_name, NULL); checkErr(err);
-            std::string tmp = platform_name;
-            if (tmp.find(amd) != std::string::npos) {
-                *gpu_platform = i;
-                printf("GPU Platform: %s", platform_name);fflush(stdout);
-#ifdef DISPLAY_ADDITION_INFO
-                err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, 0, NULL, &size); checkErr(err);
-                char* platform_version = (char*)malloc(sizeof(char) * size);
-                err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, size, platform_version, NULL); checkErr(err);
-                printf("GPU Platform %d version: %s\n", i, platform_version);
-                free(platform_version);
-#endif
-                break;
-            }
-        }
-        if(*gpu_platform==-1){
-            printf("Cannot find any AMD platform\n");fflush(stdout);
-            exit(-1);
-        }
-#elif INTEL_CPU_PLATFORM
-    for (int i = 0; i < num_platform; i++) {
-        err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_NAME, 0, NULL, &size); checkErr(err);
-        char* platform_name = (char*)malloc(sizeof(char) * size);
-        err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_NAME, size, platform_name, NULL); checkErr(err);
-        std::string tmp = platform_name;
-
-        if (tmp.find(intel_cpu) != std::string::npos && tmp.find(intel_graphic_gpu) == std::string::npos) {
-            *gpu_platform = i;
-            printf("GPU Platform: %s", platform_name); fflush(stdout);
-#ifdef DISPLAY_ADDITION_INFO
-            err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, 0, NULL, &size); checkErr(err);
-            char* platform_version = (char*)malloc(sizeof(char) * size);
-            err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, size, platform_version, NULL); checkErr(err);
-            printf("GPU Platform %d version: %s\n", i, platform_version);
-            free(platform_version);
-#endif
-            break;
-        }
-}
-    if (*gpu_platform == -1) {
-        printf("Cannot find any Intel(R) CPU platform\n"); fflush(stdout);
-        exit(-1);
-    }
-#elif INTEL_GPU_PLATFORM
-    for (int i = 0; i < num_platform; i++) {
-        err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_NAME, 0, NULL, &size); checkErr(err);
-        char* platform_name = (char*)malloc(sizeof(char) * size);
-        err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_NAME, size, platform_name, NULL); checkErr(err);
-        std::string tmp = platform_name;
-        if (tmp.find(intel_graphic_gpu) != std::string::npos) {
-            *gpu_platform = i;
-            printf("GPU Platform: %s", platform_name); fflush(stdout);
-#ifdef DISPLAY_ADDITION_INFO
-            err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, 0, NULL, &size); checkErr(err);
-            char* platform_version = (char*)malloc(sizeof(char) * size);
-            err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, size, platform_version, NULL); checkErr(err);
-            printf("GPU Platform %d version: %s\n", i, platform_version);
-            free(platform_version);
-#endif
-            break;
-        }
-    }
-    if (*gpu_platform == -1) {
-        printf("Cannot find any Intel(R) GPU platform\n"); fflush(stdout);
-        exit(-1);
-    }
+static int priority(const std::string& vendor) {
+#if defined(APPLE_PLATFORM)
+    return vendor == "apple";
+#elif defined(NVIDIA_PLATFORM)
+    return vendor == "nvidia";
+#elif defined(AMD_PLATFORM)
+    return vendor == "amd";
+#elif defined(INTEL_CPU_PLATFORM) || defined(INTEL_GPU_PLATFORM)
+    return vendor == "intel";
+#elif defined(OPENCL_LINUX_GPU)
+    return vendor == "nvidia" ? 2 : vendor == "amd";
 #else
-    for (int i = 0; i < num_platform; i++) {
-        err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_NAME, 0, NULL, &size); checkErr(err);
-        char* platform_name = (char*)malloc(sizeof(char) * size);
-        err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_NAME, size, platform_name, NULL); checkErr(err);
-        std::string tmp = platform_name;
-        if (tmp.find(nvidia) != std::string::npos            || tmp.find(amd) != std::string::npos ||
-            tmp.find(intel_graphic_gpu) != std::string::npos || tmp.find(intel_cpu) != std::string::npos) {
-            *gpu_platform = i;
-            printf("GPU OpenCL Platform: %s", platform_name);fflush(stdout);
-#ifdef DISPLAY_ADDITION_INFO
-            err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, 0, NULL, &size); checkErr(err);
-            char* platform_version = (char*)malloc(sizeof(char) * size);
-            err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, size, platform_version, NULL); checkErr(err);
-            printf("GPU Platform %d version: %s\n", i, platform_version);
-            free(platform_version);
+    return !vendor.empty();
 #endif
-            break;
-        }
-    }
-    if(*gpu_platform==-1){
-            printf("Cannot find any platform\n");fflush(stdout);
-            exit(-1);
-    }
-#endif
- ////#ifdef DISPLAY_ADDITION_INFO
- //        printf("\nPlatform %d : %s\n", i, platform_name);
- //        free(platform_name);
- //        err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, 0, NULL, &size); checkErr(err);
- //        char* platform_version = (char*)malloc(sizeof(char) * size);
- //        err = clGetPlatformInfo((*platforms)[i], CL_PLATFORM_VERSION, size, platform_version, NULL); checkErr(err);
- //        printf("\nPlatform %d version: %s\n", i, platform_version);
- //        free(platform_version);
- ////#endif
-
-
 }
 
+OpenCLSession::OpenCLSession() {
+    const char* value = std::getenv("POCKETVINA_GPU_VENDOR");
+    const std::string requested = value && *value ? value : "auto";
+    if (requested != "auto" && requested != "nvidia" && requested != "amd" && requested != "apple") {
+        std::cerr << "Invalid POCKETVINA_GPU_VENDOR '" << requested
+                  << "'. Choose auto, nvidia, amd or apple." << std::endl;
+        std::exit(EXIT_FAILURE);
+    }
 
-void SetupDevice(cl_platform_id* platforms, cl_device_id** devices, cl_int gpu_platform) {
-    cl_uint num_device;
-    cl_int err;
-    size_t device_name_size;
-    cl_ulong mem_size;
-    cl_int N = gpu_platform;
-    //Initiate device info on number N platform
+    cl_uint count = 0;
+    checkErr(clGetPlatformIDs(0, nullptr, &count));
+    std::vector<cl_platform_id> platforms(count);
+    if (count) checkErr(clGetPlatformIDs(count, platforms.data(), nullptr));
 #ifdef INTEL_CPU_PLATFORM
-    err = clGetDeviceIDs(platforms[N], CL_DEVICE_TYPE_CPU, 0, NULL, &num_device); checkErr(err);
-    *devices = (cl_device_id*)malloc(sizeof(cl_device_id) * num_device);
-    err = clGetDeviceIDs(platforms[N], CL_DEVICE_TYPE_CPU, num_device, *devices, NULL); checkErr(err);
+    constexpr auto type = CL_DEVICE_TYPE_CPU;
 #else
-    err = clGetDeviceIDs(platforms[N], CL_DEVICE_TYPE_GPU, 0, NULL, &num_device); checkErr(err);
-    *devices = (cl_device_id*)malloc(sizeof(cl_device_id) * num_device);
-    err = clGetDeviceIDs(platforms[N], CL_DEVICE_TYPE_GPU, num_device, *devices, NULL); checkErr(err);
+    constexpr auto type = CL_DEVICE_TYPE_GPU;
 #endif
-    //Display devices info
-    for (int i = 0; i < num_device; i++) {
-        err = clGetDeviceInfo((*devices)[i], CL_DEVICE_NAME, 0, NULL, &device_name_size); checkErr(err);
-        char* device_name = (char*)malloc(sizeof(char) * device_name_size);
-        err = clGetDeviceInfo((*devices)[i], CL_DEVICE_NAME, device_name_size, device_name, NULL);
-        printf("\nGPU Device: %s", device_name);
-
-#ifdef DISPLAY_ADDITION_INFO
-        err = clGetDeviceInfo((*devices)[i], CL_DEVICE_GLOBAL_MEM_SIZE, sizeof(cl_ulong), &mem_size, NULL);
-        printf("Platform %d global memory size:%f GB\n", N, (double)mem_size/1000000000);
-        err = clGetDeviceInfo((*devices)[i], CL_DEVICE_LOCAL_MEM_SIZE, sizeof(cl_ulong), &mem_size, NULL);
-        printf("Platform %d local memory size:%f KB\n", N, (double)mem_size / 1000);
-#endif
-    }
-}
-
-
-void SetupContext(cl_platform_id* platforms, cl_device_id* devices, cl_context* context, cl_uint num_device, cl_int gpu_platform_id) {
-    cl_int err;
-    //choose gpu_platform_id platform
-    cl_context_properties properties[] = { CL_CONTEXT_PLATFORM, (cl_context_properties)(platforms[gpu_platform_id]), 0 };
-    cl_int num_device_in_context;
-    *context = clCreateContext(properties, num_device, devices, NULL, NULL, &err);
-    if (err == CL_SUCCESS) {
-#ifdef DISPLAY_SUCCESS
-        printf("Create context success!\n");
-#endif
-    }
-    else {
-        printf("Fail to create context! Err(%d)\n", err);
-    }
-    err = clGetContextInfo(*context, CL_CONTEXT_NUM_DEVICES, sizeof(cl_int), &num_device_in_context, NULL); checkErr(err);
-    //printf("\nDevice number in Context: %d\n", num_device_in_context);
-}
-
-
-void SetupQueue(cl_command_queue* queue, cl_context context, cl_device_id* devices) {
-    cl_int err = 0;
-    cl_command_queue_properties props[] = { CL_QUEUE_PROFILING_ENABLE};
-    //choose 0th device
-    *queue = clCreateCommandQueueWithProperties(context, devices[0], nullptr, &err);
-
-   // *queue = clCreateCommandQueue(context, devices[0], *props, &err); checkErr(err);
-
-    if (err == CL_SUCCESS) {
-#ifdef DISPLAY_SUCCESS
-        printf("Create queue success!\n");
-#endif
-    }
-    else {
-        printf("Fail to create queue! Err(%d)\n", err);
-    }
-    
-}
-
-
-void SetupBuildProgramWithSource(cl_program program_cl, cl_program program_head, cl_device_id* devices, std::string include_path, std::string addtion) {
-    cl_int err;
-    //const char* input_head_names[1] = { "defines.h" };
-    //cl_program input_head[1] = { program_head };
-    //  -cl-opt-disable -cl-single-precision-constant -cl-unsafe-math-optimizations -cl-finite-math-only -cl-no-signed-zeros -cl-strict-aliasing
-#ifdef LARGE_BOX
-    std::string option = " -Werror -cl-single-precision-constant -cl-unsafe-math-optimizations -DLARGE_BOX -cl-mad-enable -cl-std=";
-#endif
-#ifdef SMALL_BOX
-    std::string option = " -Werror -cl-single-precision-constant -cl-unsafe-math-optimizations -DSMALL_BOX -cl-mad-enable -cl-std=";
-#endif
-
+    // An ICD can be installed without a usable GPU. Rank only devices we can actually open.
+    int best = 0;
+    for (auto platform : platforms) {
+        const auto vendor = platform_vendor(platform);
+        if (requested != "auto" && requested != vendor) continue;
+        const int rank = priority(vendor);
+        if (rank <= best) continue;
+        cl_device_id device;
+        if (clGetDeviceIDs(platform, type, 1, &device, nullptr) != CL_SUCCESS) continue;
+        platform_ = platform;
+        device_ = device;
+        best = rank;
 #ifdef OPENCL_1_2
-    option += std::string("CL1.2");
-    printf("\nOpenCL version: 1.2\n");fflush(stdout);
-#elif OPENCL_2_0
-    option += std::string("CL2.0");
-    printf("\nOpenCL version: 2.0\n"); fflush(stdout);
-#elif OPENCL_3_0
-    option += std::string("CL3.0");
-    printf("\nOpenCL version: 3.0\n");fflush(stdout);
-#endif
-    std::string head_inc_path = "-I ";
-    std::string full_path = head_inc_path + include_path + option + addtion;
-    const char* options = full_path.data();
-
-    
-    //Build program
-    err = clBuildProgram(program_cl, 1, devices, options, NULL, NULL);
-    if (CL_SUCCESS != err) {
-        printf("\nError: Failed to build program executable!");
-        char* buffer;
-        size_t logsize;
-        //Building log
-        err = clGetProgramBuildInfo(program_cl, *devices, CL_PROGRAM_BUILD_LOG, 0, NULL, &logsize); checkErr(err);
-        buffer = (char*)malloc(logsize * sizeof(char));
-        err = clGetProgramBuildInfo(program_cl, *devices, CL_PROGRAM_BUILD_LOG, logsize, buffer, NULL); checkErr(err);
-        printf("\nlog:%s", buffer);
-        free(buffer);
-        exit(-1);
-    }
-    else {
-#ifdef  DISPLAY_SUCCESS
-        printf("\nBuild program success!");
-        size_t num_kernel;
-        err = clGetProgramInfo(program_cl, CL_PROGRAM_NUM_KERNELS, sizeof(size_t), &num_kernel, NULL);
-        printf("  Program kernel number: %d\n", (int)num_kernel);
+        use_cl12_ = true;
+#else
+        use_cl12_ = vendor == "amd";
 #endif
     }
-}
-
-void SaveProgramToBinary(cl_program program_cl,const char* file_name) {
-    cl_uint err;
-    cl_uint numDevices = 0;
-    err = clGetProgramInfo(program_cl, CL_PROGRAM_NUM_DEVICES, sizeof(cl_uint), &numDevices, NULL); checkErr(err);
-    cl_device_id* devices = (cl_device_id*)malloc(sizeof(cl_device_id) * numDevices);
-    err = clGetProgramInfo(program_cl, CL_PROGRAM_DEVICES, sizeof(cl_device_id) * numDevices, devices, NULL); checkErr(err);
-    size_t* programBinarySize = (size_t*)malloc(sizeof(size_t) * numDevices);
-    err = clGetProgramInfo(program_cl, CL_PROGRAM_BINARY_SIZES, sizeof(size_t) * numDevices, programBinarySize, NULL); checkErr(err);
-    unsigned char** programBinaries = (unsigned char**)malloc(sizeof(unsigned char*) * numDevices);
-    for (int i = 0; i < numDevices; i++) {
-        programBinaries[i] = (unsigned char*)malloc(sizeof(unsigned char) * programBinarySize[i]);
+    if (!device_) {
+        std::cerr << "No matching OpenCL device (POCKETVINA_GPU_VENDOR=" << requested << ")" << std::endl;
+        checkErr(CL_DEVICE_NOT_FOUND);
     }
-    err = clGetProgramInfo(program_cl, CL_PROGRAM_BINARIES, sizeof(unsigned char*) * numDevices, programBinaries, NULL); checkErr(err);
-    FILE* fp = fopen(file_name, "w");
-    for (int i = 0; i < numDevices; i++) {
-        fwrite(programBinaries[i], 1, programBinarySize[i], fp);
-    }
-    fclose(fp);
-}
 
+    size_t size;
+    checkErr(clGetDeviceInfo(device_, CL_DEVICE_NAME, 0, nullptr, &size));
+    std::vector<char> name(size);
+    checkErr(clGetDeviceInfo(device_, CL_DEVICE_NAME, size, name.data(), nullptr));
+    std::cout << "GPU Platform: " << platform_info(platform_, CL_PLATFORM_NAME)
+              << "\nGPU Device: " << name.data() << std::flush;
 
-cl_program SetupBuildProgramWithBinary(cl_context context, cl_device_id* devices, const char* binary_file_name) {
+    cl_context_properties properties[] = {CL_CONTEXT_PLATFORM, reinterpret_cast<cl_context_properties>(platform_), 0};
     cl_int err;
-    cl_int binary_status;
-    FILE* program_handle = fopen(binary_file_name, "r");
-    fseek(program_handle, 0, SEEK_END);
-    size_t program_size = ftell(program_handle);
-    rewind(program_handle);
-    char* binary_buffer = (char*)malloc(program_size + 1);
-    fread(binary_buffer, sizeof(char), program_size, program_handle);
-    binary_buffer[program_size] = '\0';
-    fclose(program_handle);
-    cl_program program_cl = clCreateProgramWithBinary(context, 1, devices, &program_size, (const unsigned char**)&binary_buffer, &binary_status, &err); checkErr(err);
-    err = clBuildProgram(program_cl, 1, devices, NULL, NULL, NULL); checkErr(err);
-    return program_cl;
+    context_ = clCreateContext(properties, 1, &device_, nullptr, nullptr, &err);
+    checkErr(err);
+#ifndef OPENCL_1_2
+    if (!use_cl12_)
+        queue_ = clCreateCommandQueueWithProperties(context_, device_, nullptr, &err);
+    else
+#endif
+        queue_ = clCreateCommandQueue(context_, device_, 0, &err);
+    checkErr(err);
 }
 
+OpenCLSession::~OpenCLSession() {
+    clReleaseCommandQueue(queue_);
+    clReleaseContext(context_);
+}
 
+void OpenCLSession::build(cl_program program, const std::string& include_path) const {
+    std::string options = "-I " + include_path;
+    if (!use_cl12_) options += " -Werror";
+    options += " -cl-single-precision-constant -cl-unsafe-math-optimizations";
+#ifdef LARGE_BOX
+    options += " -DLARGE_BOX";
+#else
+    options += " -DSMALL_BOX";
+#endif
+#ifdef OPENCL_2_0
+    const char* standard = use_cl12_ ? "1.2" : "2.0";
+#else
+    const char* standard = use_cl12_ ? "1.2" : "3.0";
+#endif
+    options += std::string(" -cl-mad-enable -cl-std=CL") + standard;
+    std::cout << "\nOpenCL version: " << standard << std::endl;
+    const auto err = clBuildProgram(program, 1, &device_, options.c_str(), nullptr, nullptr);
+    if (err != CL_SUCCESS) {
+        size_t size;
+        checkErr(clGetProgramBuildInfo(program, device_, CL_PROGRAM_BUILD_LOG, 0, nullptr, &size));
+        std::vector<char> log(size + 1);
+        checkErr(clGetProgramBuildInfo(program, device_, CL_PROGRAM_BUILD_LOG, size, log.data(), nullptr));
+        std::cerr << "OpenCL build failed\n" << log.data() << std::endl;
+        checkErr(err);
+    }
+}
 
-void SetupKernel(cl_kernel* kernels, cl_program* programs, size_t num_kernel, const char kernel_name[][50]) {
+cl_int SetupKernel(cl_kernel* kernels, cl_program* programs, size_t num_kernel, const char kernel_name[][50]) {
     cl_int err;
     for (int i = 0; i < num_kernel; i++) {
-        kernels[i] = clCreateKernel(programs[i], kernel_name[i], &err); checkErr(err);
+        kernels[i] = clCreateKernel(programs[i], kernel_name[i], &err);
+        if (err != CL_SUCCESS) {
+            for (size_t j = 0; j < i; ++j) checkErr(clReleaseKernel(kernels[j]));
+            return err;
+        }
     }
+    return CL_SUCCESS;
 }
 
 void CreateDeviceBuffer(cl_mem* mem, cl_mem_flags flag, size_t size, cl_context context) {

@@ -1,17 +1,31 @@
 #pragma once
 #include "commonMacros.h"
 
-
 void checkErr(cl_int err);
-void SetupPlatform(cl_platform_id** platforms, cl_int* gpu_platform_id);
-void SetupDevice(cl_platform_id* platforms, cl_device_id** devices, cl_int gpu_platform_id);
-void SetupContext(cl_platform_id* platforms, cl_device_id* devices, cl_context* context, cl_uint num_device, cl_int gpu_platform_id);
-void SetupQueue(cl_command_queue* queue, cl_context context, cl_device_id* devices);
-void read_file(char** program_file, size_t* program_size, std::string file_path);
-void read_n_file(char** program_file, size_t* program_size, std::string file_paths[], size_t num_file);
-void SetupBuildProgramWithSource(cl_program program_cl, cl_program program_head, cl_device_id* devices, std::string include_path, std::string addtion);
-void SaveProgramToBinary(cl_program program_cl, const char* file_name);
-cl_program SetupBuildProgramWithBinary(cl_context context, cl_device_id* devices, const char* binary_file_name);
-void SetupKernel(cl_kernel* kernels, cl_program* programs, size_t num_kernel, const char kernel_name[][50]);
+
+// One OpenCL device, context and command queue per engine invocation.
+class OpenCLSession {
+public:
+    OpenCLSession();
+    ~OpenCLSession();
+    OpenCLSession(const OpenCLSession&) = delete;
+    OpenCLSession& operator=(const OpenCLSession&) = delete;
+
+    cl_platform_id platform() const { return platform_; }
+    cl_device_id device() const { return device_; }
+    cl_context context() const { return context_; }
+    cl_command_queue queue() const { return queue_; }
+    void build(cl_program program, const std::string& include_path) const;
+
+private:
+    cl_platform_id platform_ = nullptr;
+    cl_device_id device_ = nullptr;
+    cl_context context_;
+    cl_command_queue queue_;
+    bool use_cl12_;
+};
+
+// On failure release any kernels already created. Programs remain owned by the caller.
+cl_int SetupKernel(cl_kernel* kernels, cl_program* programs, size_t num_kernel, const char kernel_name[][50]);
 void CreateDeviceBuffer(cl_mem* mem, cl_mem_flags flag, size_t size, cl_context context);
 void SetKernelArg(cl_kernel kernel, cl_uint num, size_t size, const void* ptr);

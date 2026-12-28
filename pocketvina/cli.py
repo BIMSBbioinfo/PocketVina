@@ -1070,7 +1070,14 @@ def atlas_download(ctx, proteins, out, location):
 
 @cli.group("setup")
 def setup_group():
-    """Install what runs need besides the Python package (once per machine or user)."""
+    """Check the GPU or set up P2Rank and check Java."""
+
+
+@setup_group.command("gpu")
+def setup_gpu():
+    """Ask the installed engine to open an OpenCL GPU and create a command queue."""
+    with _user_errors((OSError, RuntimeError)):
+        click.echo(engine.check_gpu())
 
 
 @setup_group.command("p2rank")
@@ -1418,8 +1425,7 @@ def run_bench_gpu(protein: str, ligands: str, out: str, *, n_ligands: int = 100,
     g = _bench_device(gpu_spec)
     device = gpu.device_id(g) if g is not None else None
     if g is None:
-        logger.warning("nvidia-smi lists no GPU: the engines use the default GPU; GPU memory and utilisation are not "
-                       "sampled")
+        logger.info("Using the OpenCL device selected by the engine. GPU memory and utilisation are not sampled.")
     else:
         fit = gpu.fitting_procs(g, gpu.DEFAULT_VRAM_PER_PROC_MIB)
         logger.info("benchmark on GPU %d (%s, %s of %s MiB free)", g.index, g.name, g.memory_free_mib,
@@ -1554,7 +1560,7 @@ def bench_gpu(ctx, protein, ligands, n_ligands, procs, pocket, out, gpu_spec, ce
                                ligand_prep=ligand_prep, split=split, engine_timeout=engine_timeout,
                                sample_interval=sample_interval, p2rank_model=p2rank_model, tmp_dir=tmp_dir)
     g = report["gpu"]
-    click.echo(f"GPU: {g['index']} {g['name']} ({g['uuid']})" if g else "GPU: default (no nvidia-smi)")
+    click.echo(f"GPU: {g['index']} {g['name']} ({g['uuid']})" if g else f"GPU: OpenCL ({gpu.vendor_preference()})")
     click.echo(f"{report['protein_id']} pocket {report['pocket']}, {report['n_ligands']} ligands per "
                f"{'configuration (split)' if report['split'] else 'process'}, thread={report['thread']}, "
                f"warm-up {report['warmup']['runtime_s']:.1f} s")

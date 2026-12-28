@@ -22,13 +22,14 @@ keywords = ["docking", "virtual screening", "GPU", "OpenCL", "P2Rank", "AutoDock
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
     "Environment :: GPU",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Topic :: Scientific/Engineering :: Chemistry",
 ]
 # pip only copies files: the engine is a prebuilt binary in the package (rebuild it with `make -C pocketvina`), P2Rank
-# is downloaded at first use (`pocketvina setup p2rank`), Java 17 to 25 comes from the system or conda (openjdk).
+# is downloaded at first use (`pocketvina setup p2rank`). On Python 3.10+ pip also installs Java 21 for P2Rank.
 # OpenBabel: the openbabel-wheel package on PyPI; conda environments use conda-forge's openbabel instead (it provides
 # the same `openbabel` module), e.g. `conda install -c conda-forge openbabel` + `pip install --no-deps .`
 # pandas < 3: pandas 3 reads missing strings from Parquet as NaN instead of None (tested with pandas 2.x)
@@ -47,9 +48,14 @@ dependencies = [
     "posebusters",
     "py3Dmol",
     "molviewspec; python_version >= '3.10'",
+    "jdk4py>=21,<22; python_version >= '3.10' and ((sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'darwin' and platform_machine == 'arm64'))",
 ]
 
 [project.optional-dependencies]
+# Equivalent installation spellings. Wheel tags select the OS/CPU and OpenCL selects the GPU at runtime.
+nvidia = []
+amd = []
+mac = []
 # empty since 0.2: PoseBusters and the viewers are dependencies; kept so that `pip install ".[bust,viz]"` still works
 bust = []
 viz = []

@@ -8,7 +8,7 @@ Open an [issue](https://github.com/BIMSBbioinfo/PocketVina/issues). Questions ca
 [discussions](https://github.com/BIMSBbioinfo/PocketVina/discussions). For a bug, please include:
 
 - the PocketVina version (`pocketvina --version`) and how you installed it: pip, conda, Docker or from source
-- the GPU and the driver version, from `nvidia-smi`
+- the OS and architecture, `pocketvina setup gpu` output, and driver version or macOS version
 - the command or the Python code you ran
 - the full log, from a run with `-v` (e.g. `pocketvina -v dock ...`), which adds debug messages and the traceback
   of an error
@@ -27,11 +27,13 @@ git fetch upstream
 git switch -c my-change upstream/dev
 ```
 
-Install PocketVina in editable mode with the development tools (pytest, the pinned ruff, the notebook runner) and
-Meeko, which some tests use:
+On Apple silicon, [build the Mac engine](docs/installation.md#macos-source-build) before installing in editable
+mode. The engine included in a fresh checkout targets Linux.
+
+Install PocketVina with the development tools (pytest, the pinned ruff, the notebook runner) and Meeko.
 
 ```bash
-conda create -n pocketvina-dev -c conda-forge python=3.11 "openjdk>=17,<26" -y
+conda create -n pocketvina-dev -c conda-forge python=3.11 pip -y
 conda activate pocketvina-dev
 pip install -e ".[dev,meeko]"
 ```
@@ -51,7 +53,9 @@ engine's command line and writes output files in the engine's format. CI runs th
 python -m pytest tests -m "not gpu"
 ```
 
-Tests marked `gpu` need an NVIDIA GPU and the real engine. They are skipped unless you ask for them:
+Tests marked `gpu` need a GPU and the real engine. Some tests exercise NVIDIA-specific scheduling.
+On an Apple silicon Mac, build the native engine in the checkout first or follow the
+[installed wheel test](docs/gpu-sharing.md#testing-a-laptop-gpu). GPU tests are opt-in.
 
 ```bash
 POCKETVINA_GPU_TESTS=1 python -m pytest tests -m gpu
