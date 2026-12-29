@@ -4,24 +4,50 @@
 
 ### Added
 
-- `pip install pocketvina` includes Java 21 for Linux x86_64 and Apple silicon.
+- `pip install pocketvina` installs the native docking engine and Java 21 on Linux x86_64 and Apple silicon Macs.
   An explicit `JAVA_HOME` takes precedence. The `mac`, `nvidia` and `amd` extras are optional aliases.
+- The Linux wheel includes the OpenCL loader. The GPU vendor's OpenCL driver is still required.
 - Apple silicon wheels target macOS 14 and later. The Linux engine selects NVIDIA first, then AMD
   (experimental, untested on hardware). Set `POCKETVINA_GPU_VENDOR` to select a vendor explicitly.
-- `pocketvina setup gpu` checks the OpenCL platform, device and command queue. Ubuntu and macOS CI install the
-  native wheels in fresh environments.
+- `pocketvina setup gpu` checks the OpenCL platform, device and command queue.
+- [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") added CI checks that install a wheel built
+  from the source distribution on Python 3.12–3.14 and import Open Babel and RDKit in either order
+  ([#38](https://github.com/BIMSBbioinfo/PocketVina/pull/38)).
+- [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") moved the Linux and Apple silicon wheel builds
+  to a shared `uv` setup and pinned GitHub Actions dependencies. CI now tests the same wheel on
+  Python 3.12, 3.13 and 3.14 before uploading it for each platform
+  ([#42](https://github.com/BIMSBbioinfo/PocketVina/pull/42)).
 
 ### Changed
 
-- PocketVina requires pandas 3.1.2 or later and PyArrow 23 or later. Result tables keep
-  missing text as `None` and preserve the existing Parquet format.
-- PocketVina requires Python 3.12 or later.
+- [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") added pandas 3 support while preserving the
+  Parquet format and the distinction between missing text (`None`) and empty strings
+  ([#38](https://github.com/BIMSBbioinfo/PocketVina/pull/38)). PocketVina now requires Python 3.12 or
+  later, pandas 3.1.2 or later and PyArrow 23 or later.
+- Benchmark summaries now list targets without a finite RMSD and report success rates across all planned
+  targets alongside the existing results for targets with an RMSD.
 
 ### Fixed
 
-- Atlas checks downloaded JSON and Parquet data before caching it and
-  retries unreadable cached files once. A failed SAS or ChEMBL listing
-  refresh can be retried on a later call in the same session.
+- The OpenCL engine assigns one work-item to each search and ignores kernels cached by the previous
+  implementation. The default kernel cache now accounts for the GPU vendor setting.
+- CSV exports in files mode keep ligand identifiers such as `state-1` and `state-1-results` distinct.
+  Docking stops before a conflicting file name can cause one result to overwrite another.
+- If an Atlas archive lacks poses for the best pocket, `atlas.select(protein, ligand, pocket="all")`
+  can still return poses from other pockets. It warns and lists missing scored pockets in
+  `selection.unavailable_pockets`. Requesting the missing best pocket still raises an error.
+- [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") reported missing 3D viewer files in
+  Docker builds ([#29](https://github.com/BIMSBbioinfo/PocketVina/pull/29)) and added a check that
+  loads them from the installed package ([#38](https://github.com/BIMSBbioinfo/PocketVina/pull/38)).
+  [#39](https://github.com/BIMSBbioinfo/PocketVina/pull/39) added the files to the wheel.
+- [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") fixed how Atlas recovers unreadable cached files
+  ([#41](https://github.com/BIMSBbioinfo/PocketVina/pull/41)). Atlas tries one fresh download and checks
+  the JSON or requested Parquet columns before replacing the cached file. If a SAS or ChEMBL file list
+  fails to refresh, Atlas can retry on a later call in the same session.
+
+### Contributors
+
+Thanks to [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") for the packaging, compatibility and Atlas fixes.
 
 ## 0.4.9
 
@@ -39,10 +65,14 @@
   count, as it already did for a block cut at its end.
 - In the page of `Results.show()` and `Atlas.show()` in a window as narrow as a phone's, the 3D view no longer
   keeps an empty light box. It stood where the browser left the legend's mirror image unpainted.
-- `pockets_dir` in a `--config` TOML file for `pocketvina dock` is handled like the other path options: a relative
-  value is resolved against the config file's folder, not the working directory, and `~` is expanded. A relative or
-  `~` path failed with "Directory ... does not exist", and a value that is not a string ended in a traceback
-  instead of a config error.
+- [@chenyangsu](https://github.com/chenyangsu "Chen-Yang Su") fixed how `pocketvina dock --config run.toml`
+  handles `pockets_dir` and added regression tests ([#34](https://github.com/BIMSBbioinfo/PocketVina/pull/34)).
+  Relative paths now resolve from the TOML file's directory, `~` expands to the home directory, and
+  non-string values produce a configuration error instead of a traceback.
+
+### Contributors
+
+Thanks to [@chenyangsu](https://github.com/chenyangsu "Chen-Yang Su") for the configuration fix and regression tests.
 
 ## 0.4.8
 
@@ -231,6 +261,13 @@
 - The benchmarks page. How to reproduce the benchmarks is in
   [benchmark/README.md](https://github.com/BIMSBbioinfo/PocketVina/blob/main/benchmark/README.md).
 
+## 0.2.1
+
+### Changed
+
+- The release workflow now publishes PocketVina to PyPI automatically. The README links to PyPI,
+  the documentation and the test results. The docking code is unchanged from 0.2.0.
+
 ## 0.2.0
 
 ### Added
@@ -257,3 +294,10 @@
 - Ligands are docked from their largest fragment. `ligand_prep="legacy"` restores the preparation of 0.1.
 - The engine compiles its GPU code on first use into `~/.cache/pocketvina` and never writes into the installation.
 - Importing `pocketvina` no longer changes environment variables.
+- PocketVina checks available GPU memory and can retry with fewer concurrent engines.
+- The Docker image uses `P2RANK_HOME` to locate P2Rank.
+
+## 0.1.0
+
+The [first release](https://github.com/BIMSBbioinfo/PocketVina/releases/tag/v0.1.0) used P2Rank to find
+protein pockets and docked ligands into multiple pockets on the GPU.
