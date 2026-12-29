@@ -529,7 +529,7 @@ bool main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 	int num_ligands = ms.size();
 	bool all_ok = true;
 #ifdef TIME_ANALYSIS
-	std::vector<cl_event> ligands_events(num_ligands);
+	std::vector<std::vector<cl_event>> ligands_events(num_ligands);
 #endif
 	for (int ligand_count = 0; ligand_count < num_ligands; ligand_count++) {
 # ifndef NDEBUG
@@ -705,9 +705,17 @@ bool main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 		SetKernelArg(kernels[1], 10, sizeof(int),	&par.mc.ssd_par.bfgs_steps[ligand_count]);
 		SetKernelArg(kernels[1], 11, sizeof(int),	&rilc_bfgs);
 
-		checkErr(clEnqueueNDRangeKernel(queue, kernels[1], 2, nullptr, launch.global.data(), launch.local.data(),
-			0, nullptr, &event));
-		checkErr(clWaitForEvents(1, &event));
+		pocketvina::submit_searches(launch, session.is_amd(), [&](const auto& offset, const auto& size) {
+			checkErr(clEnqueueNDRangeKernel(queue, kernels[1], 2, offset.data(), size.data(), launch.local.data(),
+				0, nullptr, &event));
+			checkErr(clWaitForEvents(1, &event));
+#ifdef TIME_ANALYSIS
+			ligands_events[ligand_count].push_back(event);
+#else
+			checkErr(clReleaseEvent(event));
+#endif
+			event = nullptr;
+		});
 		checkErr(clEnqueueReadBuffer(queue, result_gpu, CL_FALSE, 0, results_size, results.get(), 0, nullptr, nullptr));
 		checkErr(clEnqueueReadBuffer(queue, result_coords_gpu, CL_TRUE, 0, coords_size, result_coords.get(), 0, nullptr, nullptr));
 
@@ -727,11 +735,7 @@ bool main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 	}
 	for (auto buffer : {ric_gpu, m_gpu, random_maps_gpu, result_coords_gpu, result_gpu})
 		if (buffer) checkErr(clReleaseMemObject(buffer));
-#ifdef TIME_ANALYSIS
-	ligands_events[ligand_count] = event;
-#else
-	if (event) checkErr(clReleaseEvent(event));
-#endif
+
 	}
 
 	for (auto kernel : kernels) checkErr(clReleaseKernel(kernel));
@@ -753,12 +757,14 @@ bool main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 		std::remove(log_file.c_str());
 	}
 	for (int ligand_count = 0; ligand_count < ms.size(); ligand_count++) {
-		cl_event event_tmp = ligands_events[ligand_count];
-		if (!event_tmp) continue;
-		err = clGetEventProfilingInfo(event_tmp, CL_PROFILING_COMMAND_START, sizeof(time_start), &time_start, NULL); checkErr(err);
-		err = clGetEventProfilingInfo(event_tmp, CL_PROFILING_COMMAND_END, sizeof(time_end), &time_end, NULL); checkErr(err);
-		total_time = time_end - time_start;
-		err = clReleaseEvent(ligands_events[ligand_count]);			checkErr(err);
+		if (ligands_events[ligand_count].empty()) continue;
+		total_time = 0;
+		for (auto event_tmp : ligands_events[ligand_count]) {
+			checkErr(clGetEventProfilingInfo(event_tmp, CL_PROFILING_COMMAND_START, sizeof(time_start), &time_start, NULL));
+			checkErr(clGetEventProfilingInfo(event_tmp, CL_PROFILING_COMMAND_END, sizeof(time_end), &time_end, NULL));
+			total_time += time_end - time_start;
+			checkErr(clReleaseEvent(event_tmp));
+		}
 		printf("\nQuickVina 2-GPU3 ligand %d runtime = %0.3f s", ligand_count,(total_time / 1000000000.0));
 
 		std::cout << std::setiosflags(std::ios::fixed);

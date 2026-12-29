@@ -28,9 +28,10 @@ template<class... Args> static void set(Args&&...) {}
 #define __kernel
 #define __global
 #define __private
-#define PV_READ_ONLY const
+#include "code_head.cl"
 #define ulong std::uint64_t
 #include "kernel2.cl"
+static_assert(sizeof(search_state) < sizeof(lig_pairs_cl), "do not copy the pair table per search");
 #undef ulong
 
 static void exercise(int count) {
@@ -50,18 +51,30 @@ static void exercise(int count) {
     visits.assign(count, 0);
     for (int i = 0; i < count; ++i) input[i].position[0] = static_cast<float>(i);
     for (auto& pose : output) pose.e = -1;
-    for (y = 0; y < height; ++y) {
-        for (x = 0; x < width; ++x) {
-            expected_map = (y * width + x) % MAX_NUM_OF_RANDOM_MAP;
-            kernel2_single(input.data(), &model, nullptr, nullptr, &maps, coords.data(),
-                           output.data(), &mis, 0, 1, 1, 1);
+    for (bool amd : {false, true}) {
+        std::fill(visits.begin(), visits.end(), 0);
+        std::size_t next = 0;
+        pocketvina::submit_searches(launch, amd, [&](const auto& offset, const auto& size) {
+            assert(offset[0] == 0 && size[0] == width && offset[1] == next);
+            assert(size[1] && size[1] % launch.local[1] == 0);
+            if (amd) assert(size[0] * size[1] <= 4096);
+            else assert(size == launch.global);
+            next += size[1];
+            for (y = offset[1]; y < next; ++y) {
+                for (x = 0; x < width; ++x) {
+                    expected_map = (y * width + x) % MAX_NUM_OF_RANDOM_MAP;
+                    kernel2_single(input.data(), &model, nullptr, nullptr, &maps, coords.data(),
+                                   output.data(), &mis, 0, 1, 1, 1);
+                }
+            }
+        });
+        assert(next == height);
+        for (int i = 0; i < count; ++i) {
+            assert(visits[i] == 1);
+            assert(output.at(i).e == static_cast<float>(i));
         }
+        for (std::size_t i = count; i < output.size(); ++i) assert(output[i].e == -1);
     }
-    for (int i = 0; i < count; ++i) {
-        assert(visits[i] == 1);
-        assert(output.at(i).e == static_cast<float>(i));
-    }
-    for (std::size_t i = count; i < output.size(); ++i) assert(output[i].e == -1);
 
     invalid = true;
     x = y = expected_map = 0;
@@ -80,7 +93,7 @@ int main() {
         pocketvina::search_launch(999);
         assert(false);
     } catch (const std::invalid_argument&) {}
-    for (int n : {1000, 8000, 16383, 16384, 16385, 17408, 17409, 20000, 32769})
+    for (int n : {1000, 4095, 4096, 4097, 8000, 16383, 16384, 16385, 17408, 17409, 20000, 32769})
         exercise(n);
     const auto largest = pocketvina::search_launch(INT_MAX);
     assert(largest.global[0] * largest.global[1] == std::size_t(INT_MAX) + 1);

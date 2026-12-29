@@ -49,8 +49,8 @@ DEFAULTS = {"pocket_rank": 1, "num_modes": 20, "energy_range": 20.0}
 # lib/atom_constants.h: atom_kind_data + atom_equivalence_data ("Se") + non_ad_metal_names
 ACCEPTED_TYPES = frozenset("C A N O P S H F I NA OA SA HD Mg Mn Zn Ca Fe Cl Br Se Cu Na K Hg Co U Cd Ni".split())
 FAIL_MARKER = "FAIL"
-LOGGED_ENV = ("POCKETVINA_KERNEL_SRC", "POCKETVINA_KERNEL_CACHE", "OPENCL_ROOT", "LD_LIBRARY_PATH",
-              "CUDA_VISIBLE_DEVICES", "POCKETVINA_DIE_WITH_PARENT", "POCKETVINA_ENGINE_SLOT")
+LOGGED_ENV = ("POCKETVINA_GPU_VENDOR", "POCKETVINA_KERNEL_SRC", "POCKETVINA_KERNEL_CACHE", "OPENCL_ROOT",
+              "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "POCKETVINA_DIE_WITH_PARENT", "POCKETVINA_ENGINE_SLOT")
 USAGE = "Usage: PocketVina-GPU --config <file> [--<option> <value> ...]"
 WAIT_FOR_S = 30  # POCKETVINA_FAKE_ENGINE_WAIT_FOR: how long a call waits for "go"
 

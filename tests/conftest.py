@@ -242,7 +242,7 @@ def fake_engine_env(tmp_path, monkeypatch) -> FakeEngine:
     import pocketvina.engine
     import pocketvina.gpu
 
-    monkeypatch.setattr(pocketvina.gpu, "list_gpus", lambda: [])
+    monkeypatch.setattr(pocketvina.gpu, "list_gpus", lambda vendor=None: [])
     monkeypatch.setattr(pocketvina.engine, "_drop_ocl_vendors", False)
     monkeypatch.delenv("OCL_ICD_VENDORS", raising=False)
     bin_dir = tmp_path / "fake_engine_bin"

@@ -1,7 +1,7 @@
-void get_heavy_atom_movable_coords(output_type_cl* tmp, const m_cl* m, ligand_atom_coords_cl* coords) {
+void get_heavy_atom_movable_coords(output_type_cl* tmp, const search_state* m, ligand_atom_coords_cl* coords) {
 	int counter = 0;
-	for (int i = 0; i < m->m_num_movable_atoms; i++) {
-		if (m->atoms[i].types[0] != EL_TYPE_H) {
+	for (int i = 0; i < m->model->m_num_movable_atoms; i++) {
+		if (m->model->atoms[i].types[0] != EL_TYPE_H) {
 			for (int j = 0; j < 3; j++)coords->coords[counter][j] = m->m_coords.coords[i][j];
 			counter++;
 		}
@@ -37,7 +37,7 @@ static inline int search_map_index(size_t index, int depth, int step) {
 __kernel
 void kernel2_single(
 				const		__global		output_type_cl*			ric,
-							__global		m_cl*					mg,
+							__global		const m_cl*				mg,
 							PV_READ_ONLY		pre_cl*					pre,
 							PV_READ_ONLY		grids_cl*				grids,
 							PV_READ_ONLY		random_maps*			random_maps,
@@ -60,11 +60,14 @@ void kernel2_single(
 		float best_e = INFINITY;
 		__private visited_cl visited;
 		visited_init(&visited);
-		m_cl m = *mg;
+		search_state m;
+		m.model = mg;
+		m.m_coords = mg->m_coords;
+		m.rigid = mg->ligand.rigid;
 
 		output_type_cl tmp = ric[gll];
 
-		change_cl g;
+		change_cl g = {0};
 
 		output_type_cl candidate;
 
@@ -77,11 +80,11 @@ void kernel2_single(
 							random_maps->int_map,
 							random_maps->sphere_map,
 							random_maps->pi_map,
-							m.ligand.begin,
-							m.ligand.end,
-							m.atoms,
+							mg->ligand.begin,
+							mg->ligand.end,
+							mg->atoms,
 							&m.m_coords,
-							m.ligand.rigid.origin[0],
+							m.rigid.origin[0],
 							mis->epsilon_fl,
 							mis->mutation_amplitude,
 							torsion_size
@@ -116,8 +119,8 @@ void kernel2_single(
 
 				tmp = candidate;
 
-				set(&tmp, &m.ligand.rigid, &m.m_coords,
-					m.atoms, m.m_num_movable_atoms, mis->epsilon_fl);
+				set(&tmp, &m.rigid, &m.m_coords,
+					mg->atoms, mg->m_num_movable_atoms, mis->epsilon_fl);
 
 				if (tmp.e < best_e) {
 					if (rilc_bfgs_enable==1){
@@ -146,8 +149,8 @@ void kernel2_single(
 
 					// set
 					if (tmp.e < best_e) {
-						set(&tmp, &m.ligand.rigid, &m.m_coords,
-							m.atoms, m.m_num_movable_atoms, mis->epsilon_fl);
+						set(&tmp, &m.rigid, &m.m_coords,
+							mg->atoms, mg->m_num_movable_atoms, mis->epsilon_fl);
 
 						best_out = tmp;
 						get_heavy_atom_movable_coords(&best_out, &m, &best_coords); // get coords

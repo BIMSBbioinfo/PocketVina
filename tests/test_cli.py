@@ -206,6 +206,37 @@ def test_python_m_pocketvina(tmp_path):
 
 # --- dock ----------------------------------------------------------------------------------------------------------
 
+def test_setup_gpu_vendor_is_scoped_to_the_engine(tmp_path, monkeypatch):
+    exe = tmp_path / "engine"
+    exe.write_text('#!/bin/sh\ntest "$1" = --check-gpu || exit 1\necho "OpenCL queue ready $POCKETVINA_GPU_VENDOR"\n')
+    exe.chmod(0o755)
+    monkeypatch.setenv("POCKETVINA_ENGINE", str(exe))
+    monkeypatch.setenv("POCKETVINA_GPU_VENDOR", "nvidia")
+    assert ok(invoke("setup", "gpu", "--gpu-vendor", "amd")).stdout.strip() == "OpenCL queue ready amd"
+    assert ok(invoke("setup", "gpu")).stdout.strip() == "OpenCL queue ready nvidia"
+    assert invoke("setup", "gpu", "--gpu-vendor", "invalid").exit_code == cli.EXIT_USAGE
+
+
+@pytest.mark.parametrize("fmt", ["atlas", "files"])
+@pytest.mark.parametrize("from_file", [True, False])
+def test_dock_amd_vendor(tmp_path, example_dir, fake_engine_env, stubs, monkeypatch, fmt, from_file):
+    plist, smiles = inputs(tmp_path, example_dir)
+    monkeypatch.setenv("POCKETVINA_GPU_VENDOR", "nvidia")
+    monkeypatch.delenv("POCKETVINA_KERNEL_CACHE")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    config = tmp_path / "run.toml"
+    config.write_text('gpu_vendor = "amd"' if from_file else 'gpu_vendor = "nvidia"')
+    flags = [] if from_file else ["--gpu-vendor", "amd"]
+    ok(invoke("dock", "--format", fmt, "--proteins", plist, "--ligands", smiles, "--out", tmp_path / "out",
+              "--top-pockets", 1, "--config", config, *flags))
+    calls = fake_engine_env.calls()
+    assert calls
+    for call in calls:
+        assert call["env"]["POCKETVINA_GPU_VENDOR"] == "amd"
+        assert call["options"]["opencl_binary_path"] == pv_engine.kernel_cache_dir(vendor="amd")
+    assert os.environ["POCKETVINA_GPU_VENDOR"] == "nvidia"
+
+
 def test_dock_atlas(tmp_path, example_dir, fake_engine_env, stubs):
     """The flags reach PocketVinaConfig (the engine config and the MANIFEST params); a rerun resumes (nothing to
     dock), other settings need --force."""
@@ -997,7 +1028,7 @@ def test_bench_gpu_samples_nvidia_smi(tmp_path, example_dir, fake_engine_env, mo
     configuration end only once a sample has seen them all (``POCKETVINA_FAKE_ENGINE_WAIT_FOR``, see
     ``fake_nvidia_smi``); without such a sample they give up waiting after 30 s and the test fails."""
     g = fake_gpus(2)[1]
-    monkeypatch.setattr(gpu, "list_gpus", lambda: fake_gpus(2))
+    monkeypatch.setattr(gpu, "list_gpus", lambda vendor=None: fake_gpus(2))
     gate = tmp_path / "engine_gate"
     for config in ("procs1", "procs2"):
         (gate / config).mkdir(parents=True)

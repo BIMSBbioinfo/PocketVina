@@ -78,6 +78,7 @@ CONFIG_FIELDS = {"database_path": "database_path", "protein_list": "protein_list
                  "pockets": "pockets", "pockets_dir": "pockets_dir", "num_modes": "num_modes",
                  "energy_range": "energy_range", "ligand_prep": "ligand_prep",
                  "ligands_per_call": "ligands_per_call", "batch_size": "batch_size", "gpus": "gpus",
+                 "gpu_vendor": "gpu_vendor",
                  "procs_per_gpu": "procs_per_gpu", "vram_per_proc": "vram_per_proc_mib",
                  "engine_timeout": "engine_timeout", "posebusters": "posebusters",
                  "posebusters_workers": "posebusters_workers", "tmp_dir": "tmp_dir", "gzip_level": "gzip_level"}
@@ -559,6 +560,8 @@ proteins done are skipped); 3 nothing docked.
 @click.option("--batch-size", type=click.IntRange(1),
               help="files: ligands per batch folder and engine call (atlas: as --ligands-per-call if that is not "
                    "set).  [default: 10]")
+@click.option("--gpu-vendor", type=click.Choice(gpu.VENDORS),
+              help="OpenCL vendor for this run, overriding POCKETVINA_GPU_VENDOR. AMD support is experimental.")
 @click.option("--gpus", help="atlas: the GPU to dock on, an nvidia-smi index or UUID; 'all' or a comma-separated list "
                              "for several.  [default: the first visible GPU]")
 @click.option("--procs-per-gpu", type=_ProcsType(),
@@ -1074,10 +1077,11 @@ def setup_group():
 
 
 @setup_group.command("gpu")
-def setup_gpu():
+@click.option("--gpu-vendor", type=click.Choice(gpu.VENDORS), help="Check this OpenCL vendor only.")
+def setup_gpu(gpu_vendor):
     """Ask the installed engine to open an OpenCL GPU and create a command queue."""
     with _user_errors((OSError, RuntimeError)):
-        click.echo(engine.check_gpu())
+        click.echo(engine.check_gpu(vendor=gpu_vendor))
 
 
 @setup_group.command("p2rank")

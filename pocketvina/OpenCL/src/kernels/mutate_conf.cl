@@ -23,9 +23,10 @@ void output_type_cl_increment(output_type_cl* x, const change_cl* c, float facto
 }
 
  void normalize_angle(float* x) {
-	while (1) {
+	// Do not spin indefinitely if rounding prevents range reduction.
+	for (int pass = 0; pass < 4; ++pass) {
 		if (*x >= -(M_PI) && *x <= (M_PI)) {
-			break;
+			return;
 		}
 		else if (*x > 3 * (M_PI)) {
 			float n = (*x - (M_PI)) / (2 * (M_PI));
@@ -42,9 +43,10 @@ void output_type_cl_increment(output_type_cl* x, const change_cl* c, float facto
 			*x += 2 * (M_PI);
 		}
 		else {
-			break;
+			return;
 		}
 	}
+	*x = remainder(*x, 2 * M_PI_F);
 }
 
  bool quaternion_is_normalized(float* q) {
@@ -105,7 +107,7 @@ const float vec_distance_sqr(const float* a, const float* b) {
 
 float gyration_radius(				int				m_lig_begin,
 									int				m_lig_end,
-						const		atom_cl*		atoms,
+						__global const atom_cl* atoms,
 						const		m_coords_cl*	m_coords_gpu,
 						const		float*			m_lig_node_origin
 ) {
@@ -129,7 +131,7 @@ void mutate_conf_cl(const					int				step,
 							PV_READ_ONLY		float*			random_fl_pi_map,
 					const					int				m_lig_begin,
 					const					int				m_lig_end,
-					const					atom_cl*		atoms,
+					__global const atom_cl* atoms,
 					const					m_coords_cl*	m_coords_gpu,
 					const					float*			m_lig_node_origin_gpu,
 					const					float			epsilon_fl,

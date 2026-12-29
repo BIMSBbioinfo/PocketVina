@@ -317,6 +317,8 @@ class PocketVinaConfig:
     - posebusters_workers: processes for the PoseBusters checks (default the CPUs available, at most 16).
     - ligands_per_call: "atlas" only: ligands per engine call (default batch_size if set, else 1000; 0: all at once).
     - engine_timeout: seconds one engine call may take; a slower call is stopped (default no limit).
+    - gpu_vendor: OpenCL vendor for this run ("auto", "nvidia", "amd" or "apple"). By default the engine
+      inherits POCKETVINA_GPU_VENDOR. Explicit AMD selection is experimental and uses one visible GPU.
     - gpus: "atlas" only: the GPU to dock on, an nvidia-smi index or UUID (default the first visible one, e.g. the
       one SLURM gives the job); "all" or "0,2" for several (usually one job per GPU is simpler).
     - procs_per_gpu: "atlas" only: pockets docked at the same time on the GPU, a number or "auto" (default: as many
@@ -348,6 +350,7 @@ class PocketVinaConfig:
     gpus: Optional[str] = None
     procs_per_gpu: Union[int, str] = gpu.AUTO
     vram_per_proc_mib: int = gpu.DEFAULT_VRAM_PER_PROC_MIB
+    gpu_vendor: Optional[str] = None
 
     def __post_init__(self):
         if not self.smiles_file:
@@ -390,6 +393,8 @@ class PocketVinaConfig:
             raise ValueError(f"posebusters must be True or False, got {self.posebusters!r}")
         self.posebusters_workers = _check_optional_int("posebusters_workers", self.posebusters_workers, 1)
         self.gpus = gpu.check_gpu_spec(self.gpus)
+        if gpu.vendor_preference(self.gpu_vendor) in ("amd", "apple") and self.gpus is not None:
+            raise ValueError("gpus selects NVIDIA devices and cannot be used with an AMD or Apple GPU")
         self.procs_per_gpu = gpu.check_procs_per_gpu(self.procs_per_gpu)
         self.vram_per_proc_mib = _check_optional_int("vram_per_proc_mib", self.vram_per_proc_mib, 1)
         if self.vram_per_proc_mib is None:
@@ -957,7 +962,8 @@ class PocketVinaGPU:
                 size=(self.pocket_config.size_x, self.pocket_config.size_y, self.pocket_config.size_z),
                 thread=self.pocket_config.thread, pocket=int(pocket['rank']), seed=self.config.seed,
                 num_modes=self.config.num_modes, energy_range=self.config.energy_range,
-                opencl_binary_path=self.opencl_binary_path)
+                opencl_binary_path=(self.opencl_binary_path if self.opencl_binary_path is not None
+                                    else engine.kernel_cache_dir(vendor=self.config.gpu_vendor)))
         except Exception as e:
             print(f"An unexpected error occurred: {e}")
             return None
@@ -1190,7 +1196,8 @@ class PocketVinaGPU:
 
                         before = self._output_stats(protein_file, pocket, folder)
                         # The engine runs in a temp dir (never the package directory); it writes <folder>_out
-                        result = engine.run_engine(config_file, cwd=cwd, timeout=self.config.engine_timeout)
+                        result = engine.run_engine(config_file, cwd=cwd, timeout=self.config.engine_timeout,
+                                                   env_extra=gpu.vendor_env(self.config.gpu_vendor))
                         if result.timed_out:
                             # killed: its outputs may be missing or cut short, none of them is merged
                             self.logger.error(f"Error in docking: engine timed out after {self.config.engine_timeout:g}"

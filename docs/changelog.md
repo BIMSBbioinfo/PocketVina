@@ -7,7 +7,10 @@
 - `pip install pocketvina` includes Java 21 for Linux x86_64 and Apple silicon.
   An explicit `JAVA_HOME` takes precedence. The `mac`, `nvidia` and `amd` extras are optional aliases.
 - Apple silicon wheels target macOS 14 and later. The Linux engine selects NVIDIA first, then AMD
-  (experimental, untested on hardware). Set `POCKETVINA_GPU_VENDOR` to select a vendor explicitly.
+  (experimental). Set `POCKETVINA_GPU_VENDOR` to select a vendor explicitly.
+- `pocketvina dock` and `pocketvina setup gpu` accept `--gpu-vendor amd` to select an AMD GPU for a single run.
+  The Python and TOML option is `gpu_vendor`. AMD detection on Mesa Rusticl requires explicit selection.
+  Docking now uses less memory per search and submits at most 4,096 searches at a time on AMD GPUs.
 - `pocketvina setup gpu` checks the OpenCL platform, device and command queue. Ubuntu and macOS CI install the
   native wheels in fresh environments.
 
