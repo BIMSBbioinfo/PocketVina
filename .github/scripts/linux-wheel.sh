@@ -29,21 +29,8 @@ for so in libc.so.6 libstdc++.so.6 libm.so.6 libgcc_s.so.1 libdl.so.2 libpthread
     ln -s "/usr/lib/x86_64-linux-gnu/$so" "$work/syslibs/$so"
 done
 if [[ -z ${PV_BOOST_ROOT:-} ]]; then
-    (
-        cd "$work"
-        archive=boost_1_77_0.tar.bz2
-        if [[ -n ${PV_BOOST_ARCHIVE:-} ]]; then
-            cp "$PV_BOOST_ARCHIVE" "$archive"
-        else
-            curl -q --proto '=https' -fsSL --retry 3 "https://archives.boost.io/release/1.77.0/source/$archive" -o "$archive"
-        fi
-        echo "fc9f85fc030e233142908241af7a846e60630aa7388de9a5fafb1f3a26840854  $archive" | sha256sum -c -
-        tar -xjf "$archive"
-        cd boost_1_77_0
-        ./bootstrap.sh --with-libraries=filesystem,program_options,thread
-        ./b2 -j2 --layout=system --stagedir="$PWD" link=static threading=multi cxxstd=17 variant=release stage
-    )
-    PV_BOOST_ROOT="$work/boost_1_77_0"
+    PV_BOOST_ROOT="$work/boost"
+    bash "$scripts/build-boost.sh" "$PV_BOOST_ROOT"
 fi
 boost=$(realpath "$PV_BOOST_ROOT")
 grep -q '^#define BOOST_LIB_VERSION "1_77"' "$boost/boost/version.hpp"

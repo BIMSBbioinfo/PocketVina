@@ -1,0 +1,60 @@
+name: Docker
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/docker.yml"
+      - ".github/scripts/build-boost.sh"
+      - "pocketvina/**"
+      - "app/**"
+      - "example/**"
+      - "pyproject.toml"
+      - "setup.py"
+      - "MANIFEST.in"
+      - "README.md"
+      - "LICENSE"
+      - "LICENSES/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        engine: [prebuilt, source]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build --build-arg ENGINE=${{ matrix.engine }} -t pocketvina .
+      - name: Check installed image without a GPU
+        run: |
+          docker run --rm --network none -i pocketvina python - <<'PY'
+          import io
+          import os
+          import subprocess
+
+          from app.app import app
+          from openbabel import pybel
+          from pocketvina import engine, p2rank
+
+          assert os.getuid() != 0
+          assert "pdbqt" in pybel.informats
+          assert p2rank.check_java() == 21 and p2rank.find_p2rank()
+          subprocess.run([engine.engine_path(), "--version"], check=True)
+          client = app.test_client()
+          assert client.get("/").status_code == 200
+          upload = {"protein_file": (io.BytesIO(b"END\n"), "test.pdb")}
+          assert client.post("/add_protein", data=upload).status_code == 200
+          PY
