@@ -13,7 +13,7 @@ GPU when it runs. For an unreleased build, [install the local wheel](#test-a-bui
 | --- | --- | --- |
 | Linux x86_64 | NVIDIA | Tested on Tesla P40 |
 | macOS 14 or later, arm64 | Apple silicon | Local source build tested on a MacBook M3 |
-| Linux x86_64 | AMD | Experimental, untested on hardware |
+| Linux x86_64 | AMD | Experimental. Tested on Radeon 780M with Mesa Rusticl 26.3.3 |
 
 Use Python 3.12–3.14. Pip installs pandas 3.1.2 or later, PyArrow 23 or later and
 Open Babel via `openbabel-wheel`. Avoid installing the separate `openbabel` distribution
@@ -51,9 +51,26 @@ Leave `POCKETVINA_GPU_VENDOR` unset for automatic selection. On Linux, PocketVin
 first, then an AMD GPU. On Apple silicon it uses the Apple GPU.
 
 To test a specific vendor, set `POCKETVINA_GPU_VENDOR` to `nvidia`, `amd` or `apple` for that command.
-For example, on a Linux machine with two different GPU vendors, run `POCKETVINA_GPU_VENDOR=amd pocketvina setup gpu`.
-The check fails if the requested GPU is unavailable. Use the same prefix for `pocketvina dock` or set the variable
-before starting Python. Unset the variable or set it to `auto` to restore automatic selection.
+For a single command, use `pocketvina setup gpu --gpu-vendor amd` to check the AMD driver, then
+pass `--gpu-vendor amd` to `pocketvina dock`. The equivalent settings are `gpu_vendor = "amd"` in
+a TOML configuration and `PocketVinaConfig(..., gpu_vendor="amd")` in Python.
+
+The command-line option overrides the TOML setting, which overrides the environment.
+Use `auto` to restore automatic selection for one run. AMD support is experimental. The engine uses
+the first matching GPU on the selected platform. Leave the NVIDIA-specific `--gpus` option unset for AMD.
+
+On vendor-neutral OpenCL platforms such as Mesa Rusticl, only an explicit AMD preference
+enables lookup by device vendor ID. Automatic selection is unchanged.
+
+On a Radeon 780M with Mesa Rusticl 26.3.3 we tested docking with
+`RUSTICL_ENABLE=radeonsi` and `POCKETVINA_GPU_VENDOR=amd`. If `clinfo -l` lists the platform
+but no GPU, try setting `RUSTICL_ENABLE=radeonsi` for both the check and the docking command.
+A successful `setup gpu` check confirms that the engine can open the device and create a queue.
+
+AMD runs split large requests into batches of up to 4,096 searches, keeping the requested
+search count and seed. The default kernel cache updates automatically. If you have set
+`POCKETVINA_KERNEL_CACHE` explicitly, point it to a new directory when upgrading to avoid
+reusing older kernels.
 
 ## Check the installation
 

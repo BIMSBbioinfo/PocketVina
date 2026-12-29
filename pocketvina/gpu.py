@@ -23,6 +23,8 @@ DEFAULT_VRAM_PER_PROC_MIB = 6600  # 6.4 GB measured at thread=8000 on a Tesla P4
 DEFAULT_MARGIN_MIB = 1024         # left free on every GPU by procs_per_gpu="auto"
 AUTO = "auto"
 ALL_GPUS = "all"
+VENDOR_ENV = "POCKETVINA_GPU_VENDOR"
+VENDORS = (AUTO, "nvidia", "amd", "apple")
 NVIDIA_SMI_QUERY = ("nvidia-smi", "--query-gpu=index,uuid,name,memory.total,memory.free",
                     "--format=csv,noheader,nounits")
 NVIDIA_SMI_TIMEOUT_S = 30
@@ -114,22 +116,31 @@ def visible_gpus(gpus: Sequence[GPU], visible_devices: Optional[str],
     return chosen
 
 
-def vendor_preference() -> str:
-    """OpenCL vendor requested for this process. The engine validates and selects the device."""
-    return os.environ.get("POCKETVINA_GPU_VENDOR") or "auto"
+def vendor_preference(vendor: Optional[str] = None) -> str:
+    """An explicit selection overrides the inherited preference for this run only."""
+    if vendor is None:
+        return os.environ.get(VENDOR_ENV) or AUTO
+    if vendor not in VENDORS:
+        raise ValueError(f"gpu_vendor must be one of {VENDORS}, got {vendor!r}")
+    return vendor
 
 
-def use_nvidia_smi() -> bool:
+def vendor_env(vendor: Optional[str]) -> Dict[str, str]:
+    """Environment overrides for the engine subprocess, leaving the caller's environment alone."""
+    return {} if vendor is None else {VENDOR_ENV: vendor_preference(vendor)}
+
+
+def use_nvidia_smi(vendor: Optional[str] = None) -> bool:
     """An explicit AMD or Apple selection must ignore NVIDIA devices on the same host."""
-    return vendor_preference() in ("auto", "nvidia")
+    return vendor_preference(vendor) in (AUTO, "nvidia")
 
 
-def list_gpus() -> List[GPU]:
+def list_gpus(vendor: Optional[str] = None) -> List[GPU]:
     """NVIDIA GPUs available for scheduling, filtered by CUDA_VISIBLE_DEVICES.
 
     With no NVIDIA list the engine selects its OpenCL device directly.
     """
-    if not use_nvidia_smi():
+    if not use_nvidia_smi(vendor):
         return []
     visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
     try:
@@ -294,9 +305,9 @@ class MemorySampler:
     whole time. A value stays None when it could not be measured (no nvidia-smi or ``/proc``, or no engine running
     at a measurement)."""
 
-    def __init__(self, pids, interval: float = MEMORY_POLL_S):
+    def __init__(self, pids, interval: float = MEMORY_POLL_S, *, vendor: Optional[str] = None):
         self.pids, self.interval = pids, interval
-        self._smi = use_nvidia_smi() and shutil.which(NVIDIA_SMI_APPS[0]) is not None
+        self._smi = use_nvidia_smi(vendor) and shutil.which(NVIDIA_SMI_APPS[0]) is not None
         self._records: List[dict] = []
         self._lock = threading.Lock()
         self._stop = threading.Event()

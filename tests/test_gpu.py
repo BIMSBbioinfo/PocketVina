@@ -56,7 +56,7 @@ def stubs(monkeypatch):
 def use_gpus(fake_engine_env, monkeypatch):
     """``use_gpus(list)``: what ``gpu.list_gpus`` returns in this test (``fake_engine_env`` makes it [])."""
     def install(gpus):
-        monkeypatch.setattr(gpu, "list_gpus", lambda: list(gpus))
+        monkeypatch.setattr(gpu, "list_gpus", lambda vendor=None: list(gpus))
         return gpus
     return install
 
@@ -212,6 +212,23 @@ def test_opencl_vendor_isolates_scheduling_and_kernel_cache(monkeypatch, fake_sm
     assert len(keys) == 3
     monkeypatch.setenv("POCKETVINA_GPU_VENDOR", "nvidia")
     assert gpu.use_nvidia_smi()
+
+
+def test_amd_run_uses_its_own_cache_and_skips_nvidia(monkeypatch, fake_smi):
+    monkeypatch.setenv("POCKETVINA_GPU_VENDOR", "nvidia")
+    base = dict(protein_paths="p.txt", smiles_file="l.csv", output_format="atlas")
+    cfg = PocketVinaConfig(**base, gpu_vendor="amd")
+    assert pipeline.plan_engine_slots(cfg) == [None]
+    assert not gpu.MemorySampler(lambda: [], vendor=cfg.gpu_vendor)._smi
+    key = engine.kernel_cache_key(vendor=cfg.gpu_vendor)
+    assert key != engine.kernel_cache_key()
+    monkeypatch.setenv("POCKETVINA_GPU_VENDOR", "amd")
+    assert key == engine.kernel_cache_key()
+    assert gpu.use_nvidia_smi("auto")
+    with pytest.raises(ValueError, match="NVIDIA"):
+        PocketVinaConfig(**base, gpu_vendor="amd", gpus="all")
+    with pytest.raises(ValueError, match="gpu_vendor"):
+        PocketVinaConfig(**base, gpu_vendor="unknown")
 
 
 def test_list_gpus_runs_nvidia_smi(fake_smi, monkeypatch, tmp_path):

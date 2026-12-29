@@ -506,10 +506,13 @@ class _Slot(NamedTuple):
     device: Optional[str]  # CUDA_VISIBLE_DEVICES of its engines (a GPU UUID); None: the environment's
     work: str              # the engines' working dir, configs, outputs and logs
     kernel_cache: str      # opencl_binary_path
+    vendor: Optional[str] = None
 
     def env(self, marker: Optional[str] = None) -> Dict[str, str]:
         """``env_extra`` for ``run_engine``; ``marker`` (``SLOT_ENV``) lets ``_kill_engines`` find the engine."""
-        env = {} if self.device is None else {"CUDA_VISIBLE_DEVICES": self.device}
+        env = gpu.vendor_env(self.vendor)
+        if self.device is not None:
+            env["CUDA_VISIBLE_DEVICES"] = self.device
         if marker:
             env[SLOT_ENV] = marker
         return env
@@ -605,7 +608,7 @@ def plan_engine_slots(config: PocketVinaConfig) -> List[Optional[str]]:
     GPU (the first GPU on the selected OpenCL platform): ``procs_per_gpu`` slots (1 for "auto") of value None.
     ``ValueError`` if ``config.gpus`` names a GPU that is not visible, or is set while ``nvidia-smi`` lists none.
     """
-    gpus = gpu.list_gpus()
+    gpus = gpu.list_gpus(config.gpu_vendor)
     if config.gpus not in (None, gpu.ALL_GPUS):
         if not gpus:
             raise ValueError(f"gpus={config.gpus!r}: nvidia-smi lists no GPU here (not installed, no NVIDIA driver, "
@@ -623,11 +626,11 @@ def plan_engine_slots(config: PocketVinaConfig) -> List[Optional[str]]:
     return list(devices)
 
 
-def _kernel_cache_for(device: Optional[str]) -> str:
+def _kernel_cache_for(device: Optional[str], vendor: Optional[str] = None) -> str:
     """``engine.kernel_cache_dir()`` as an engine with ``CUDA_VISIBLE_DEVICES=device`` (None: the environment's)
     sees it: its key then names that GPU's model and driver, so GPUs of different models never share kernels. The
     environment of this process is left alone (other threads, e.g. another run's engine slots, read it)."""
-    return kernel_cache_dir() if device is None else kernel_cache_dir(device)
+    return kernel_cache_dir(vendor=vendor) if device is None else kernel_cache_dir(device, vendor=vendor)
 
 
 def _has_kernels(cache: str) -> bool:
@@ -1244,13 +1247,14 @@ class _Docking:
         """The engine slots, started with the first engine call: the settings are checked on it in this thread
         (they are the same for every call, so a problem stops the run before any engine starts), and kernel caches
         that several slots share are built first (``_warm_kernel_caches``)."""
+        vendor = self.pv.config.gpu_vendor
         slots = [_Slot(f"slot{n}", device, os.path.join(self.tmp_root, "slots", f"slot{n}"),
-                       _kernel_cache_for(device)) for n, device in enumerate(self.devices, 1)]
+                       _kernel_cache_for(device, vendor), vendor) for n, device in enumerate(self.devices, 1)]
         config, _, _ = _write_call_config(self.eng, first, slots[0])
         _unlink(config)
         _warm_kernel_caches(slots, self.eng, first, self.lig, self.tmp_root)
         pool = _SlotPool(slots, self.eng)
-        self.memory = gpu.MemorySampler(running_engines).start()
+        self.memory = gpu.MemorySampler(running_engines, vendor=vendor).start()
         return pool
 
     def _collect(self, block: bool) -> None:

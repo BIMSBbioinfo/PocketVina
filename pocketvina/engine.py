@@ -194,7 +194,7 @@ def kernel_source_dir() -> str:
     return PACKAGE_DIR
 
 
-def kernel_cache_dir(visible_devices=_THIS_PROCESS) -> str:
+def kernel_cache_dir(visible_devices=_THIS_PROCESS, *, vendor: Optional[str] = None) -> str:
     """Folder for the compiled OpenCL kernels (the config's ``opencl_binary_path``); the engine creates it.
 
     ``$POCKETVINA_KERNEL_CACHE`` if set, else ``~/.cache/pocketvina/kernels/<key>`` (``$XDG_CACHE_HOME`` instead of
@@ -210,10 +210,10 @@ def kernel_cache_dir(visible_devices=_THIS_PROCESS) -> str:
         base = os.path.join(os.path.expanduser("~"), ".cache")
     if not os.path.isabs(base):  # no home directory: never a path relative to the working directory
         base = os.path.join(tempfile.gettempdir(), f"pocketvina-{_user_tag()}")
-    return os.path.join(base, "pocketvina", "kernels", kernel_cache_key(visible_devices))
+    return os.path.join(base, "pocketvina", "kernels", kernel_cache_key(visible_devices, vendor=vendor))
 
 
-def kernel_cache_key(visible_devices=_THIS_PROCESS) -> str:
+def kernel_cache_key(visible_devices=_THIS_PROCESS, *, vendor: Optional[str] = None) -> str:
     """Hash the engine, kernel sources, vendor preference and available NVIDIA device/driver information.
 
     A change of vendor gets a separate cache even on hosts without nvidia-smi. The OpenCL driver checks
@@ -222,9 +222,9 @@ def kernel_cache_key(visible_devices=_THIS_PROCESS) -> str:
     if visible_devices is _THIS_PROCESS:
         visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
     h = hashlib.sha256()
-    identity = _gpu_identity(visible_devices) if gpu.use_nvidia_smi() else ()
+    identity = _gpu_identity(visible_devices) if gpu.use_nvidia_smi(vendor) else ()
     for part in (_file_sha256(engine_path()), _tree_sha256(kernel_source_dir(), KERNEL_SOURCE_DIRS),
-                 gpu.vendor_preference(), *identity):
+                 gpu.vendor_preference(vendor), *identity):
         h.update(part.encode("utf-8", "surrogateescape") + b"\0")
     return h.hexdigest()[:16]
 
@@ -488,11 +488,11 @@ def run_engine(config_path, *, cwd, env_extra=None, log_path=None, timeout=None)
     return _run_opencl(cmd, cwd, engine_env(env_extra), log_path, timeout)
 
 
-def check_gpu() -> str:
+def check_gpu(*, vendor: Optional[str] = None) -> str:
     """Device and queue diagnostics from the same OpenCL setup as docking. Raise RuntimeError on failure."""
     exe = engine_path()
     with tempfile.TemporaryDirectory(prefix="pocketvina_gpu_") as cwd:
-        check = _run_opencl([exe, "--check-gpu"], cwd, engine_env(), None, 60)
+        check = _run_opencl([exe, "--check-gpu"], cwd, engine_env(gpu.vendor_env(vendor)), None, 60)
     if check.timed_out:
         raise RuntimeError("OpenCL GPU check timed out after 60 seconds.")
     detail = check.log_tail.strip()

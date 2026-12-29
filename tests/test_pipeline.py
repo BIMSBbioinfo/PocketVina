@@ -102,7 +102,7 @@ def install_stubs(n_pockets=None):
     ``fake_engine_env``), for a separate process; tests use ``stubs``."""
     pipeline.predict_pockets = stub_predict_pockets(n_pockets)
     pipeline.receptor_pdbqt = pv_main.receptor_pdbqt = cropped_receptor()
-    gpu.list_gpus = lambda: []
+    gpu.list_gpus = lambda vendor=None: []
 
 
 @pytest.fixture

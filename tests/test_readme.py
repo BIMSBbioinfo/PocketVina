@@ -80,7 +80,8 @@ def test_automatic_install_and_platform_checks(page):
         for extra in ("nvidia", "mac", "amd"):
             assert f'pip install "pocketvina[{extra}]"' in text
         assert "pocketvina setup gpu" in text and "POCKETVINA_GPU_VENDOR" in text
-        assert re.search(r"AMD.*untested", text)
+        assert re.search(r"AMD.*Experimental", text)
+        assert "pocketvina setup gpu --gpu-vendor amd" in text
         for system in ("ubuntu", "macos"):
             workflow = f"wheel-{system}.yml"
             assert f"](https://github.com/BIMSBbioinfo/PocketVina/actions/workflows/{workflow})" in text

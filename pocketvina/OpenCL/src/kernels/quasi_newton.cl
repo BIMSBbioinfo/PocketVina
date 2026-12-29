@@ -56,7 +56,12 @@ float g_evaluate(			PV_READ_ONLY	grid_cl*	g,
 	int m_i = g->m_i;
 	int m_j = g->m_j;
 	int m_k = g->m_k;
-	if(m_i * m_j * m_k == 0)printf("\nkernel2: g_evaluate ERROR!#1");
+	// Do not index or interpolate a missing grid.
+	if (m_i < 2 || m_j < 2 || m_k < 2 ||
+	    m_i > MAX_NUM_OF_GRID_MI || m_j > MAX_NUM_OF_GRID_MJ || m_k > MAX_NUM_OF_GRID_MK) {
+		if (deriv) deriv[0] = deriv[1] = deriv[2] = 0;
+		return INFINITY;
+	}
 	float tmp_vec[3] = { m_coords[0] - g->m_init[0],m_coords[1] - g->m_init[1] ,m_coords[2] - g->m_init[2] };
 	float tmp_vec2[3] = { g->m_factor[0],g->m_factor[1] ,g->m_factor[2] };
 	float s[3];
@@ -67,6 +72,10 @@ float g_evaluate(			PV_READ_ONLY	grid_cl*	g,
 	int a[3];
 	int m_data_dims[3] = { m_i,m_j,m_k };
 	for (int i = 0; i < 3; i++){
+		if (!isfinite(s[i]) || g->m_dim_fl_minus_1[i] != m_data_dims[i] - 1) {
+			if (deriv) deriv[0] = deriv[1] = deriv[2] = 0;
+			return INFINITY;
+		}
 		if (s[i] < 0) {
 			miss[i] = -s[i];
 			region[i] = -1;
@@ -76,7 +85,6 @@ float g_evaluate(			PV_READ_ONLY	grid_cl*	g,
 		else if (s[i] >= g->m_dim_fl_minus_1[i]) {
 			miss[i] = s[i] - g->m_dim_fl_minus_1[i];
 			region[i] = 1;
-			if (m_data_dims[i] < 2)printf("\nKernel2: g_evaluate ERROR!#2");
 			a[i] = m_data_dims[i] - 2;
 			s[i] = 1;
 		}
@@ -87,8 +95,6 @@ float g_evaluate(			PV_READ_ONLY	grid_cl*	g,
 		}
 		if (s[i] < 0)printf("\nKernel2: g_evaluate ERROR!#3");
 		if (s[i] > 1)printf("\nKernel2: g_evaluate ERROR!#4");
-		if (a[i] < 0)printf("\nKernel2: g_evaluate ERROR!#5");
-		if (a[i] + 1 >= m_data_dims[i])printf("\nKernel2: g_evaluate ERROR!#5");
 	}
 
 	float tmp_m_factor_inv[3] = { g->m_factor_inv[0],g->m_factor_inv[1],g->m_factor_inv[2] };
@@ -199,13 +205,14 @@ float ig_eval_deriv(						output_type_cl*		x,
 											change_cl*			g, 
 						const				float				v,
 								PV_READ_ONLY	grids_cl*			grids,
-											m_cl*				m,
+											search_state*				m,
 						const				float				epsilon_fl
 ) {
 	float e = 0;
 	int nat = num_atom_types(grids->atu);
-	for (int i = 0; i < m->m_num_movable_atoms; i++) {
-		int t = m->atoms[i].types[grids->atu];
+	for (int i = 0; i < m->model->m_num_movable_atoms; i++) {
+		int t = m->model->atoms[i].types[grids->atu];
+		if (t < 0) return INFINITY;
 		if (t >= nat) {
 			for (int j = 0; j < 3; j++)m->minus_forces.coords[i][j] = 0;
 			continue;
@@ -307,7 +314,7 @@ inline void angle_to_quaternion2(				float*		out,
 void set(	const				output_type_cl* x,
 								rigid_cl*		lig_rigid_gpu,
 								m_coords_cl*	m_coords_gpu,	
-			const				atom_cl*		atoms,				
+			__global const atom_cl* atoms,
 			const				int				m_num_movable_atoms,
 			const				float			epsilon_fl
 ) {
@@ -319,7 +326,8 @@ void set(	const				output_type_cl* x,
 	int begin = lig_rigid_gpu->atom_range[0][0];
 	int end =	lig_rigid_gpu->atom_range[0][1];
 	for (int i = begin; i < end; i++) {
-		local_to_lab(m_coords_gpu->coords[i], lig_rigid_gpu->origin[0], &atoms[i].coords[0], lig_rigid_gpu->orientation_m[0]);
+		const atom_cl atom = atoms[i];
+		local_to_lab(m_coords_gpu->coords[i], lig_rigid_gpu->origin[0], atom.coords, lig_rigid_gpu->orientation_m[0]);
 	}
 	//************** end node.set_conf **************//
 
@@ -357,7 +365,8 @@ void set(	const				output_type_cl* x,
 		begin = lig_rigid_gpu->atom_range[current][0];
 		end =	lig_rigid_gpu->atom_range[current][1];
 		for (int i = begin; i < end; i++) {
-			local_to_lab(m_coords_gpu->coords[i], lig_rigid_gpu->origin[current], &atoms[i].coords[0], lig_rigid_gpu->orientation_m[current]);
+			const atom_cl atom = atoms[i];
+			local_to_lab(m_coords_gpu->coords[i], lig_rigid_gpu->origin[current], atom.coords, lig_rigid_gpu->orientation_m[current]);
 		}
 	}
 	//************** end branches_set_conf **************//
@@ -399,7 +408,7 @@ inline void curl(float* e, float* deriv, float v, const float epsilon_fl) {
 
 float eval_interacting_pairs_deriv(			PV_READ_ONLY	pre_cl*			pre,
 									const				float			v,
-									const				lig_pairs_cl*   pairs,
+									__global const lig_pairs_cl* pairs,
 									const			 	m_coords_cl*	m_coords,
 														m_minus_forces* minus_forces,
 									const				float			epsilon_fl
@@ -439,19 +448,17 @@ void POT_deriv(	const					m_minus_forces* minus_forces,
 ) {
 	int num_torsion = lig_rigid_gpu->num_children;
 	int num_rigid = num_torsion + 1;
-	float position_derivative_tmp[MAX_NUM_OF_RIGID][3];
 	float position_derivative[MAX_NUM_OF_RIGID][3];
-	float orientation_derivative_tmp[MAX_NUM_OF_RIGID][3];
 	float orientation_derivative[MAX_NUM_OF_RIGID][3];
-	float torsion_derivative[MAX_NUM_OF_RIGID]; // torsion_derivative[0] has no meaning(root node has no torsion)
+
 
 	for (int i = 0; i < num_rigid; i++) {
 		int begin = lig_rigid_gpu->atom_range[i][0];
 		int end = lig_rigid_gpu->atom_range[i][1];
-		for (int k = 0; k < 3; k++)position_derivative_tmp[i][k] = 0; 
-		for (int k = 0; k < 3; k++)orientation_derivative_tmp[i][k] = 0;
+		for (int k = 0; k < 3; k++)position_derivative[i][k] = 0;
+		for (int k = 0; k < 3; k++)orientation_derivative[i][k] = 0;
 		for (int j = begin; j < end; j++) {
-			for (int k = 0; k < 3; k++)position_derivative_tmp[i][k] += minus_forces->coords[j][k];
+			for (int k = 0; k < 3; k++)position_derivative[i][k] += minus_forces->coords[j][k];
 
 			float tmp1[3] = {	m_coords->coords[j][0] - lig_rigid_gpu->origin[i][0],
 								m_coords->coords[j][1] - lig_rigid_gpu->origin[i][1],
@@ -461,13 +468,12 @@ void POT_deriv(	const					m_minus_forces* minus_forces,
 								minus_forces->coords[j][2] };
 			float tmp3[3];
 			product(tmp3, tmp1, tmp2);
-			for (int k = 0; k < 3; k++)orientation_derivative_tmp[i][k] += tmp3[k];
+			for (int k = 0; k < 3; k++)orientation_derivative[i][k] += tmp3[k];
 		}
 	}
 
 	// position_derivative 
 	for (int i = num_rigid - 1; i >= 0; i--) {// from bottom to top
-		for (int k = 0; k < 3; k++)position_derivative[i][k] = position_derivative_tmp[i][k]; // self
 		// looking for chidren node
 		for (int j = 0; j < num_rigid; j++) {
 			if (lig_rigid_gpu->children_map[i][j] == true) {
@@ -478,7 +484,6 @@ void POT_deriv(	const					m_minus_forces* minus_forces,
 
 	// orientation_derivetive
 	for (int i = num_rigid - 1; i >= 0; i--) { // from bottom to top
-		for (int k = 0; k < 3; k++)orientation_derivative[i][k] = orientation_derivative_tmp[i][k]; // self
 		// looking for chidren node
 		for (int j = 0; j < num_rigid; j++) {
 			if (lig_rigid_gpu->children_map[i][j] == true) { // self + children node + product
@@ -493,28 +498,27 @@ void POT_deriv(	const					m_minus_forces* minus_forces,
 		}
 	}
 
-	// torsion_derivative
-	for (int i = num_rigid - 1; i >= 0; i--) { // from bottom to top
+	// Only non-root nodes contribute torsions.
+	for (int i = num_rigid - 1; i > 0; i--) {
 		float sum = 0;
 		for (int j = 0; j < 3; j++) sum += orientation_derivative[i][j] * lig_rigid_gpu->axis[i][j];
-		torsion_derivative[i] = sum;
+		g->lig_torsion[i - 1] = sum;
 	}
 
 	for (int k = 0; k < 3; k++)	g->position[k] = position_derivative[0][k];
 	for (int k = 0; k < 3; k++) g->orientation[k] = orientation_derivative[0][k];
-	for (int k = 0; k < num_torsion; k++) g->lig_torsion[k] = torsion_derivative[k + 1];// no meaning for node 0
 }
 
 
 float m_eval_deriv(						output_type_cl*		c,
 										change_cl*			g,
-										m_cl*				m,
+										search_state*				m,
 							PV_READ_ONLY	pre_cl*				pre,
 							PV_READ_ONLY	grids_cl*			grids,
 					const	__global	float*				v,
 					const				float				epsilon_fl
 ) {
-	set(c, &m->ligand.rigid, &m->m_coords, m->atoms, m->m_num_movable_atoms, epsilon_fl);
+	set(c, &m->rigid, &m->m_coords, m->model->atoms, m->model->m_num_movable_atoms, epsilon_fl);
 
 	float e = ig_eval_deriv(	c,
 								g, 
@@ -526,13 +530,13 @@ float m_eval_deriv(						output_type_cl*		c,
 	
 	e += eval_interacting_pairs_deriv(	pre,
 										v[0],
-										&m->ligand.pairs,
+										&m->model->ligand.pairs,
 										&m->m_coords,
 										&m->minus_forces,
 										epsilon_fl
 									);
 
-	POT_deriv(&m->minus_forces, &m->ligand.rigid, &m->m_coords, g);
+	POT_deriv(&m->minus_forces, &m->rigid, &m->m_coords, g);
 
 	return e;
 }
@@ -612,7 +616,7 @@ inline float to_norm(const change_cl* in, const int n, const int torsion_size)
 	return d_test;
 }
 
-inline int line_search_lewisoverton(					m_cl* 			m,
+inline int line_search_lewisoverton(					search_state* 			m,
 										PV_READ_ONLY 		pre_cl* 		pre,
 										PV_READ_ONLY 		grids_cl* 		grids,
 														int 			n,
@@ -698,7 +702,7 @@ inline int line_search_lewisoverton(					m_cl* 			m,
 	}
 }
 
-float line_search(					 	m_cl*				m,
+float line_search(					 	search_state*				m,
 							PV_READ_ONLY	pre_cl*				pre,
 							PV_READ_ONLY	grids_cl*			grids,
 										int					n,
@@ -775,7 +779,7 @@ bool bfgs_update(			matrix*			h,
 
 void rilc_bfgs(						output_type_cl* 	x,
 								change_cl* 			g,
-								m_cl* 				m_cl_gpu,
+								search_state* 				m_cl_gpu,
 					PV_READ_ONLY	pre_cl* 			p_cl_gpu,
 					PV_READ_ONLY	grids_cl* 			ig_cl_gpu,
 			const	__global	mis_cl*				mis,
@@ -798,8 +802,9 @@ void rilc_bfgs(						output_type_cl* 	x,
 
 
 	float lm_alpha = 0;
-	float lm_s[MAX_HESSIAN_MATRIX_SIZE] = { 0 };
-	float lm_y[MAX_HESSIAN_MATRIX_SIZE] = { 0 };
+	// Both vectors hold n = 6 + torsion_size entries, not a Hessian.
+	float lm_s[6 + MAX_NUM_OF_LIG_TORSION];
+	float lm_y[6 + MAX_NUM_OF_LIG_TORSION];
 	float lm_ys = 0;
 	fx = m_eval_deriv(	x,
 						g,
@@ -963,7 +968,7 @@ void rilc_bfgs(						output_type_cl* 	x,
 
 void bfgs(					output_type_cl*			x,
 								change_cl*			g,
-								m_cl*				m,
+								search_state*				m,
 					PV_READ_ONLY	pre_cl*				pre,
 					PV_READ_ONLY	grids_cl*			grids,
 			const	__global	mis_cl*				mis,

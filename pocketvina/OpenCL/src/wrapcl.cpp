@@ -125,6 +125,20 @@ static int priority(const std::string& vendor) {
 #endif
 }
 
+// Mesa's Rusticl platform identifies Mesa, not the vendor of each GPU.
+static cl_device_id find_amd_gpu(cl_platform_id platform) {
+    cl_uint count = 0;
+    if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, 0, nullptr, &count) != CL_SUCCESS || !count) return nullptr;
+    std::vector<cl_device_id> devices(count);
+    if (clGetDeviceIDs(platform, CL_DEVICE_TYPE_GPU, count, devices.data(), nullptr) != CL_SUCCESS) return nullptr;
+    for (auto device : devices) {
+        cl_uint vendor_id = 0;
+        if (clGetDeviceInfo(device, CL_DEVICE_VENDOR_ID, sizeof(vendor_id), &vendor_id, nullptr) == CL_SUCCESS &&
+            vendor_id == 0x1002) return device;
+    }
+    return nullptr;
+}
+
 OpenCLSession::OpenCLSession() {
     const char* value = std::getenv("POCKETVINA_GPU_VENDOR");
     const std::string requested = value && *value ? value : "auto";
@@ -146,19 +160,26 @@ OpenCLSession::OpenCLSession() {
     // An ICD can be installed without a usable GPU. Rank only devices we can actually open.
     int best = 0;
     for (auto platform : platforms) {
-        const auto vendor = platform_vendor(platform);
+        auto vendor = platform_vendor(platform);
+        cl_device_id device = nullptr;
+        // Keep automatic selection unchanged on vendor-neutral platforms.
+        if (vendor.empty() && requested == "amd" && type == CL_DEVICE_TYPE_GPU && priority("amd") > best) {
+            device = find_amd_gpu(platform);
+            if (!device) continue;
+            vendor = "amd";
+        }
         if (requested != "auto" && requested != vendor) continue;
         const int rank = priority(vendor);
         if (rank <= best) continue;
-        cl_device_id device;
-        if (clGetDeviceIDs(platform, type, 1, &device, nullptr) != CL_SUCCESS) continue;
+        if (!device && clGetDeviceIDs(platform, type, 1, &device, nullptr) != CL_SUCCESS) continue;
         platform_ = platform;
         device_ = device;
         best = rank;
+        amd_ = vendor == "amd";
 #ifdef OPENCL_1_2
         use_cl12_ = true;
 #else
-        use_cl12_ = vendor == "amd";
+        use_cl12_ = amd_;
 #endif
     }
     if (!device_) {

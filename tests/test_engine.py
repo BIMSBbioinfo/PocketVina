@@ -642,6 +642,15 @@ def _digest(path):
 
 
 @pytest.mark.gpu
+@pytest.mark.skipif(os.environ.get("POCKETVINA_GPU_VENDOR") != "amd", reason="requires an AMD OpenCL GPU")
+def test_real_engine_amd_queue(monkeypatch):
+    """Select AMD explicitly even on a host configured for NVIDIA."""
+    monkeypatch.setenv("POCKETVINA_GPU_VENDOR", "nvidia")
+    assert "OpenCL queue ready" in engine.check_gpu(vendor="amd")
+    assert os.environ["POCKETVINA_GPU_VENDOR"] == "nvidia"
+
+
+@pytest.mark.gpu
 def test_real_engine_large_search_and_old_cache(tmp_path, monkeypatch, job, repo_root):
     """A stale source tree cannot seed the new cache. Then exercise the first padded grid and a warm reload."""
     cache = tmp_path / "cache"
@@ -684,6 +693,7 @@ def test_real_engine_kernel_cache(tmp_path, monkeypatch, job):
     cold, _ = _run_job(tmp_path, job, out="cold", work="work_cold", log_path=tmp_path / "cold.log", timeout=900)
     cold_log = (tmp_path / "cold.log").read_text(errors="replace")
     assert cold.ok, cold.log_tail
+    assert "g_evaluate ERROR" not in cold_log
     assert "Build kernel 1 from source" in cold_log and f"Saved OpenCL kernels to {cache}" in cold_log
     kernels = {k: (_digest(cache / k), os.stat(cache / k).st_mtime_ns) for k in engine.KERNEL_FILES}
     assert sorted(os.listdir(cache)) == sorted(engine.KERNEL_FILES)  # no temp files left behind
@@ -691,6 +701,7 @@ def test_real_engine_kernel_cache(tmp_path, monkeypatch, job):
     warm, _ = _run_job(tmp_path, job, out="warm", work="work_warm", log_path=tmp_path / "warm.log", timeout=900)
     warm_log = (tmp_path / "warm.log").read_text(errors="replace")
     assert warm.ok, warm.log_tail
+    assert "g_evaluate ERROR" not in warm_log
     assert f"Loaded OpenCL kernels from {cache}" in warm_log and "from source" not in warm_log
     assert {k: (_digest(cache / k), os.stat(cache / k).st_mtime_ns) for k in engine.KERNEL_FILES} == kernels
 

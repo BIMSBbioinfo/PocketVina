@@ -13,6 +13,7 @@ public:
 
     cl_platform_id platform() const { return platform_; }
     cl_device_id device() const { return device_; }
+    bool is_amd() const { return amd_; }
     cl_context context() const { return context_; }
     cl_command_queue queue() const { return queue_; }
     void build(cl_program program, const std::string& include_path) const;
@@ -22,6 +23,7 @@ private:
     cl_device_id device_ = nullptr;
     cl_context context_;
     cl_command_queue queue_;
+    bool amd_ = false;
     bool use_cl12_;
 };
 
