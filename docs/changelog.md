@@ -17,6 +17,12 @@
   missing text as `None` and preserve the existing Parquet format.
 - PocketVina requires Python 3.12 or later.
 
+### Fixed
+
+- Atlas checks downloaded JSON and Parquet data before caching it and
+  retries unreadable cached files once. A failed SAS or ChEMBL listing
+  refresh can be retried on a later call in the same session.
+
 ## 0.4.9
 
 ### Added
