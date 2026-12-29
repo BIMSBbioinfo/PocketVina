@@ -165,7 +165,8 @@ def test_wheel_contents(tmp_path):
     assert (info["pocketvina/PocketVina-GPU"].external_attr >> 16) & stat.S_IXUSR  # pip keeps the mode
     assert "Root-Is-Purelib: true" in wheel  # the files sit at the root, only the tag is not "any"
     py = {n for n in names if n.endswith(".py")}
-    assert {"pocketvina/__init__.py", "pocketvina/cli.py", "pocketvina/p2rank.py", "pocketvina/io/results.py"} <= py
+    assert {"pocketvina/__init__.py", "pocketvina/cli.py", "pocketvina/p2rank.py", "pocketvina/io/results.py",
+            "pocketvina/io/pb.py"} <= py
     assert all(n.startswith(("pocketvina/", f"pocketvina-{VERSION}.dist-info/")) for n in names)
     assert {f"pocketvina/OpenCL/src/kernels/{k}" for k in KERNELS} <= names
     assert {"pocketvina/OpenCL/inc/kernel2.h", "pocketvina/OpenCL/inc/commonMacros.h"} <= names

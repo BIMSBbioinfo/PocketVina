@@ -3,6 +3,7 @@
 Only committed proteins (those with ``manifest/<protein_id>.json``) are read. Parquet parts of a protein that is
 being written, or was left half committed by a crash, are ignored by the DataFrame readers and the DuckDB views.
 """
+import contextlib
 import csv
 import gzip
 import json
@@ -20,9 +21,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .. import pdbqt
-from . import posefile, tables
+from . import pb, posefile, tables
+from .pb import PB_KEY
 from .sas import decode as decode_sas
-from .writer import FORMAT, ResultsDir
+from .writer import FORMAT, ResultsDir, _tmp_name, _unlink
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,8 @@ BEST_COLUMNS = ("protein_id", "ligand_idx", "ligand_id", "vina", "best_pocket", 
 BEST_SCORES_COLUMNS = ("protein_id", "ligand_id", "vina", "best_pocket", "best_mode", "ligand_efficiency")
 EXPORT_WHAT = ("best", "all")
 EXPORT_FORMATS = ("sdf", "pdbqt", "csv")
+_CSV_BATCH_SIZE = 32768
+_POSE_BATCH_SIZE = 32768
 MAX_OPEN_POSE_FILES = 16
 # ligand part of export file names: "<protein_id>-pocket<k>-<stem>_best.pdbqt" must stay under NAME_MAX (255 bytes)
 MAX_STEM = 100
@@ -44,9 +48,11 @@ _UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 # DuckDB's read_parquet options; without hive_partitioning = false, a key=value folder anywhere in the results path
 # ("/scratch/run=1/results") becomes an extra column of every view (pq.read_table: partitioning=None, the same)
 _READ_PARQUET = "union_by_name = true, hive_partitioning = false"
+# DuckDB 2.0.1 can fold NOT isnan(vina) to true using finite Parquet statistics even when NaNs are present.
+# Match pandas notna(), which also admits infinities.
+_DOCKED = "best_pocket >= 1 AND (isfinite(vina) OR isinf(vina))"
 # PoseBusters results (pocketvina.bust): columns pairs() adds, join keys, schema metadata of a part
 PAIRS_DERIVED = ("pb_valid", "ligand_efficiency")
-PB_KEY = ("protein_id", "ligand_idx", "pocket", "mode")
 PB_JOIN = ("protein_id", "ligand_idx", "best_pocket", "best_mode")
 PB_CHECKS_META = b"pocketvina.pb_checks"
 PB_POSES_META = b"pocketvina.poses_sha256"
@@ -68,14 +74,6 @@ def short_floats(values) -> np.ndarray:
     return arr.cast(pa.string()).cast(pa.float64()).to_numpy(zero_copy_only=False)
 
 
-def _to_csv(df: pd.DataFrame, path_or_file, **kw) -> None:
-    """``df.to_csv`` with "\\n" line ends on every OS and pandas version."""
-    try:
-        df.to_csv(path_or_file, lineterminator="\n", **kw)
-    except TypeError:  # pandas < 1.5 calls it line_terminator
-        df.to_csv(path_or_file, line_terminator="\n", **kw)
-
-
 def _sql_str(s: str) -> str:
     return "'" + s.replace("'", "''") + "'"
 
@@ -84,9 +82,128 @@ def _sql_list(strings: Iterable[str]) -> str:
     return "[" + ", ".join(_sql_str(s) for s in strings) + "]"
 
 
-def _read_parts(files: List[str], columns: Optional[List[str]] = None) -> pd.DataFrame:
-    parts = [pq.read_table(f, columns=columns, partitioning=None).replace_schema_metadata(None) for f in files]
-    return tables._parts_to_frame(parts)
+def _pb_join(files) -> tuple[str, str, str]:
+    """Join the validated check set by the four fields of the best pose."""
+    if not files:
+        return "", "p.pb_status", "CAST(NULL AS BOOLEAN)"
+    on = " AND ".join(f"b.{k} = p.{j}" for k, j in zip(PB_KEY, PB_JOIN, strict=True))
+    return f" LEFT JOIN posebusters AS b ON {on}", "coalesce(b.pb_status, p.pb_status)", "b.pb_valid"
+
+
+def _score_limit(top: Optional[int]) -> Optional[int]:
+    if top is None:
+        return None
+    n = operator.index(top)
+    if isinstance(top, bool) or n < 0:
+        raise ValueError(f"top must be a non-negative int or None, got {top!r}")
+    return min(n, 2**63 - 1)  # DuckDB limits are signed 64-bit integers
+
+
+def _efficiency(vina, heavy: np.ndarray) -> np.ndarray:
+    """Use the printed Vina score, with NaN for missing or nonpositive heavy atom counts."""
+    return np.divide(-short_floats(vina), heavy, out=np.full(len(heavy), np.nan), where=heavy > 0)
+
+
+@contextlib.contextmanager
+def _csv_output(path, columns):
+    """Publish a complete CSV only after all batches have been written and the file has closed."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = _tmp_name(path)
+    # Do not make an existing private export more widely readable on replacement.
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o666
+    stream = open(tmp, "x", newline="", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, mode))
+    try:
+        with stream:
+            csv.writer(stream, lineterminator="\n").writerow(columns)
+            yield stream
+        os.replace(tmp, path)
+    except BaseException:
+        _unlink(tmp)
+        raise
+
+
+def _ordered_batches(query: str, pb_files=None):
+    """Stream Arrow batches from a sort or join, limiting the number of concurrent scan buffers."""
+    import duckdb
+
+    with duckdb.connect(config={"threads": 1}) as con:
+        if pb_files:
+            pb.install(con, pb_files, pb.PAIR_COLUMNS)
+        relation = con.sql(query)
+        # Older DuckDB releases expose the batch reader as fetch_record_batch.
+        read = getattr(relation, "to_arrow_reader", None) or relation.fetch_record_batch
+        with read(_CSV_BATCH_SIZE) as reader:
+            yield from reader
+
+
+def _mode_batches(path: str):
+    """Sort a single batch locally. For larger parts, sort across all batches with stable tie order."""
+    columns = ["ligand_idx", "pocket", "mode", "affinity", "rmsd_lb", "rmsd_ub"]
+    with pq.ParquetFile(path) as part:
+        if not part.metadata.num_rows:
+            return
+        if part.metadata.num_rows <= _CSV_BATCH_SIZE:
+            table = part.read(columns=columns)
+            yield from table.sort_by([(c, "ascending") for c in ("pocket", "ligand_idx", "mode")]).to_batches()
+            return
+    yield from _ordered_batches(f"""
+        SELECT {", ".join(columns)}
+        FROM read_parquet({_sql_str(path)}, {_READ_PARQUET}, file_row_number = true)
+        ORDER BY pocket, ligand_idx, mode, file_row_number""")
+
+
+def _export_ligands(path: str, *, smiles=False) -> pa.Table:
+    """Read export metadata in ligand index order without building a reverse name lookup."""
+    columns = ["ligand_idx", "ligand_id"]
+    if smiles:
+        columns.append("smiles_docked")
+    ligands = pq.read_table(path, columns=columns, partitioning=None)
+    indices = np.arange(len(ligands), dtype=np.int32)
+    if not np.array_equal(ligands["ligand_idx"].to_numpy(), indices):
+        ligands = ligands.sort_by([("ligand_idx", "ascending")])
+        if not np.array_equal(ligands["ligand_idx"].to_numpy(), indices):
+            raise ValueError(f"{path}: expected one ligand per ligand_idx from 0 to {len(ligands) - 1}")
+    return ligands.drop(["ligand_idx"])
+
+
+def _pair_batches(files, pb_files):
+    """Scan pairs in stored order, overlaying current checks only when present."""
+    if not pb_files:
+        for path in files:
+            with pq.ParquetFile(path) as part:
+                # The CSV writer consumes one batch at a time. Avoid parallel column buffers.
+                yield from part.iter_batches(batch_size=_CSV_BATCH_SIZE, columns=list(BEST_COLUMNS), use_threads=False)
+        return
+
+    pb_join, status, _ = _pb_join(pb_files)
+    fields = ", ".join(f"p.{name}" for name in BEST_COLUMNS if name != "pb_status")
+    # Restore pair order after joining the validated checks.
+    query = f"""
+        SELECT {fields}, {status} AS pb_status
+        FROM read_parquet({_sql_list(files)}, {_READ_PARQUET}, file_row_number = true) AS p
+        {pb_join} ORDER BY p.file_row_number"""
+    yield from _ordered_batches(query, pb_files)
+
+
+def _write_best_batch(batch: pa.RecordBatch, writer) -> None:
+    """Keep the legacy decimal and missing-value conventions without building a DataFrame."""
+    columns = []
+    for name in BEST_COLUMNS:
+        values = batch[name].to_numpy(zero_copy_only=False)
+        if name in ("vina", "rmsd_lb", "rmsd_ub"):
+            values = short_floats(values)
+            values = np.where(np.isnan(values), None, values)
+        elif name in ("best_pocket", "best_mode"):
+            values = np.where(values >= 1, values, None)
+        columns.append(values.tolist())
+    writer.writerows(zip(*columns, strict=True))
+
+
+def _pose_signature(stat: os.stat_result) -> tuple[int, int, int, int]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
 class Results:
@@ -107,6 +224,7 @@ class Results:
             raise ValueError(f"{self._dir.manifest_file}: format {manifest.get('format')!r}, expected {FORMAT!r}")
         self._manifest = manifest
         self._readers = OrderedDict()
+        self._reader_signatures = {}
         self._ligand_ids = None  # ligand_idx -> ligand_id
         self._ligand_index = None  # ligand_id -> ligand_idx
         self._n_heavy_by_idx = None  # ligand_idx -> heavy atoms of the docked fragment
@@ -126,7 +244,7 @@ class Results:
     def close(self):
         """Close the open pose files (they are reopened when needed)."""
         while self._readers:
-            self._readers.popitem()[1].close()
+            self._close_reader(next(iter(self._readers)))
 
     # --- proteins and tables ---------------------------------------------------------------------------------------
 
@@ -173,6 +291,8 @@ class Results:
         schema = tables.SCHEMAS.get(name)
         if name != "ligands" and schema is None and not os.path.isdir(os.path.join(self.path, "tables", name)):
             raise KeyError(f"no table {name!r} in {self.path}")
+        if name == "posebusters":
+            return self.posebusters(protein, columns)
         if name == "ligands" and protein is not None:
             raise ValueError("the ligands table is not split by protein")
         columns = list(columns) if columns is not None else None
@@ -223,9 +343,7 @@ class Results:
         None (default): all proteins.
         top: only the first N rows, e.g. 10; None (default): all rows.
         """
-        from .. import viz
-
-        return viz.table(self, top=top, protein=protein)[list(BEST_SCORES_COLUMNS)]
+        return self._ranked(protein, _score_limit(top))[0]
 
     def select(self, protein: str, ligand, pocket=None, mode=1):
         """One protein x ligand pair, to show, check or save (a ``pocketvina.selection.Selection``):
@@ -266,24 +384,62 @@ class Results:
     def _best_scores_head(self, protein: ProteinArg, n: int) -> Tuple[pd.DataFrame, int]:
         """``(best_scores(protein, top=n), number of rows of best_scores(protein))`` without reading every pair into
         memory (DuckDB: a count and ORDER BY ... LIMIT over the pairs parts), for runs with millions of pairs."""
+        return self._ranked(protein, _score_limit(n), count=True)
+
+    def _ranked(self, protein: ProteinArg, top: Optional[int], *, rich=False, count=False):
+        """Return the ranked DataFrame and an optional total. Only viz.table needs SMILES and checks."""
         import duckdb
 
+        if protein is not None and not isinstance(protein, str):
+            protein = list(protein)  # pairs and PoseBusters may both need a one-shot iterator
         files = self._part_files("pairs", protein)
-        if not files:
-            return self.best_scores(protein, top=n), 0
-        # the rows and the order of viz.table: a pose (best_pocket >= 1, vina not NaN), by vina, protein, ligand_idx
-        docked = (f"FROM read_parquet({_sql_list(files)}, {_READ_PARQUET}) "
-                  "WHERE best_pocket >= 1 AND NOT isnan(vina)")
+        ligands = self._part_files("ligands")
+        pb_files = self._posebusters_files(protein) if rich else []
+        columns = list(BEST_SCORES_COLUMNS)
         con = duckdb.connect()
         try:
-            total = con.execute(f"SELECT count(*) {docked}").fetchall()[0][0]
-            df = con.execute(f"SELECT protein_id, ligand_idx, ligand_id, vina, best_pocket, best_mode {docked} "
-                             f"ORDER BY vina, protein_id, ligand_idx LIMIT {operator.index(n)}").df()
+            for name, parts in (("pairs", files), ("ligands", ligands)):
+                if parts:
+                    con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet({_sql_list(parts)}, "
+                                f"{_READ_PARQUET})")
+                else:
+                    con.register(name, tables.SCHEMAS[name].empty_table())
+            # Preserve the input order for equal keys, including repeated protein selections.
+            con.execute("CREATE VIEW eligible AS SELECT *, row_number() OVER () AS input_order FROM pairs "
+                        f"WHERE {_DOCKED}")
+            total = con.execute("SELECT count(*) FROM eligible").fetchone()[0] if count else None
+            order = "vina, protein_id, ligand_idx, input_order"
+            limit = "" if top is None else f" ORDER BY {order} LIMIT {top}"
+            extra = pb_join = ""
+            if rich:
+                columns.insert(2, "smiles_docked")
+                if pb_files:
+                    pb.install(con, pb_files, pb.PAIR_COLUMNS)
+                pb_join, status, valid = _pb_join(pb_files)
+                extra = f", l.smiles_docked, {status} AS pb_status, {valid} AS pb_valid"
+            df = con.execute(f"""
+                SELECT p.protein_id, p.ligand_id, p.vina, p.best_pocket, p.best_mode, l.n_heavy{extra}
+                FROM (SELECT * FROM eligible{limit}) AS p
+                LEFT JOIN ligands AS l ON p.ligand_idx = l.ligand_idx{pb_join}
+                ORDER BY p.vina, p.protein_id, p.ligand_idx, p.input_order""").df()
+            if rich:
+                # A check below the cutoff still determines the columns of the original full table.
+                show_status, show_valid = df.pb_status.notna().any(), df.pb_valid.notna().any()
+                if top is not None and len(df) == top and (not show_status or (pb_files and not show_valid)):
+                    show_status, show_valid = con.execute(
+                        f"SELECT count({status}) > 0, count({valid}) > 0 FROM eligible p{pb_join}").fetchone()
+                if show_status:
+                    columns.append("pb_status")
+                if show_valid:
+                    df["pb_valid"] = df["pb_valid"].astype("boolean")
+                    columns.append("pb_valid")
         finally:
             con.close()
+
         df = tables._normalize_strings(df)
-        df["ligand_efficiency"] = self._ligand_efficiency(df)
-        return df[list(BEST_SCORES_COLUMNS)], total
+        heavy = df["n_heavy"].to_numpy(dtype=float, na_value=np.nan)
+        df["ligand_efficiency"] = _efficiency(df["vina"], heavy)
+        return df[columns], total
 
     def _n_heavy(self) -> np.ndarray:
         """Heavy atoms of the docked fragment by ligand_idx (float, NaN if unknown or 0)."""
@@ -303,8 +459,7 @@ class Results:
         heavy = np.full(len(idx), np.nan)
         known = (idx >= 0) & (idx < len(n_heavy))
         heavy[known] = n_heavy[idx[known]]
-        with np.errstate(invalid="ignore", divide="ignore"):
-            return -short_floats(df["vina"]) / heavy  # the score the engine printed, e.g. -6.3, not -6.3000002
+        return _efficiency(df["vina"], heavy)
 
     def _with_posebusters(self, df: pd.DataFrame, protein: ProteinArg, need_valid: bool) -> pd.DataFrame:
         files = self._posebusters_files(protein)
@@ -312,10 +467,9 @@ class Results:
             if need_valid:
                 df["pb_valid"] = pd.array([pd.NA] * len(df), dtype="boolean")
             return df
-        pb = _read_parts(files, [*PB_KEY, "pb_status", "pb_valid"])
-        pb = pb.drop_duplicates(list(PB_KEY)).rename(columns={"pocket": "best_pocket", "mode": "best_mode",
-                                                                "pb_status": "_pb_status"})
-        merged = df.merge(pb, how="left", on=list(PB_JOIN), sort=False, validate="many_to_one")
+        checks = pb.read(files, pb.PAIR_COLUMNS)
+        checks = checks.rename(columns={"pocket": "best_pocket", "mode": "best_mode", "pb_status": "_pb_status"})
+        merged = df.merge(checks, how="left", on=list(PB_JOIN), sort=False, validate="many_to_one")
         merged.index = df.index
         found = merged["_pb_status"].notna()
         df["pb_status"] = merged["_pb_status"].where(found, df["pb_status"])
@@ -357,7 +511,7 @@ class Results:
         files = self._posebusters_files(protein)
         if not files:
             return tables._empty_frame(tables.POSEBUSTERS, columns)
-        return _read_parts(files, columns)
+        return pb.read(files, columns)
 
     def posebusters_checks(self, protein: str) -> List[str]:
         """Names of the PoseBusters checks in the mask bits of a protein's results (``bust.check_names``)."""
@@ -374,7 +528,8 @@ class Results:
     def duckdb(self):
         """In-memory DuckDB connection with the views ``ligands, proteins, pockets, pocket_runs, modes, pairs`` over
         the Parquet files of the committed proteins (as they are now: reconnect to see proteins committed later), and
-        ``posebusters`` when there are PoseBusters results (see ``posebusters``).
+        ``posebusters`` when there are PoseBusters results (see ``posebusters``). Checks are validated and
+        copied into a temporary table at connection time. Reconnect after replacing a check file.
 
         The ``pairs`` view has the columns of ``pairs()``: the ``pairs`` table with ``pb_status`` / ``pb_valid`` of
         the PoseBusters row of the highest-affinity pose (same pocket and mode; ``pb_valid`` is NULL without one,
@@ -384,21 +539,24 @@ class Results:
         import duckdb
 
         con = duckdb.connect()
-        for name in TABLES:
-            if name == "pairs":
-                continue  # below: it joins the ligands and the PoseBusters results
-            files = self._part_files(name)
-            if not files:
-                con.register(name, tables.SCHEMAS[name].empty_table())
-                continue
-            # an explicit file list, not a glob: a view is re-read at every query, and a glob would then also match
-            # the parts of a protein that another process is committing (no manifest yet)
-            con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet({_sql_list(files)}, {_READ_PARQUET})")
-        pb_files = self._posebusters_files()
-        if pb_files:
-            con.execute(f"CREATE VIEW posebusters AS SELECT * FROM read_parquet({_sql_list(pb_files)}, "
-                        f"{_READ_PARQUET})")
-        self._pairs_view(con, pb_files)
+        try:
+            for name in TABLES:
+                if name == "pairs":
+                    continue  # below: it joins the ligands and the PoseBusters results
+                files = self._part_files(name)
+                if not files:
+                    con.register(name, tables.SCHEMAS[name].empty_table())
+                    continue
+                # an explicit file list, not a glob: a view is re-read at every query, and a glob would then also match
+                # the parts of a protein that another process is committing (no manifest yet)
+                con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet({_sql_list(files)}, {_READ_PARQUET})")
+            pb_files = self._posebusters_files()
+            if pb_files:
+                pb.install(con, pb_files)
+            self._pairs_view(con, pb_files)
+        except BaseException:
+            con.close()
+            raise
         return con
 
     def _pairs_view(self, con, pb_files: List[str]) -> None:
@@ -407,22 +565,7 @@ class Results:
         if not files:
             con.register("pairs", PAIRS_VIEW.empty_table())
             return
-        if pb_files:
-            # pairs(): the first row of each pose (in protein order, then file order) when a pose has several; the
-            # file positions come from a join (list_position over the file list per row costs rows x files)
-            key = ", ".join(f"r.{k}" for k in PB_KEY)
-            file_pos = ", ".join(f"({_sql_str(f)}, {n})" for n, f in enumerate(pb_files))
-            pb_join = f"""
-            LEFT JOIN (
-                SELECT {key}, r.pb_status, r.pb_valid
-                FROM read_parquet({_sql_list(pb_files)}, {_READ_PARQUET}, filename = true,
-                                  file_row_number = true) AS r
-                LEFT JOIN (VALUES {file_pos}) AS f(filename, file_pos) ON f.filename = r.filename
-                QUALIFY row_number() OVER (PARTITION BY {key} ORDER BY f.file_pos, r.file_row_number) = 1
-            ) AS b ON {" AND ".join(f"b.{k} = p.{j}" for k, j in zip(PB_KEY, PB_JOIN, strict=False))}"""
-            pb_status, pb_valid = "coalesce(b.pb_status, p.pb_status)", "b.pb_valid"
-        else:
-            pb_join, pb_status, pb_valid = "", "p.pb_status", "CAST(NULL AS BOOLEAN)"
+        pb_join, pb_status, pb_valid = _pb_join(pb_files)
         # the score as the engine printed it (short_floats: -6.3, not -6.300000190734863)
         con.execute(f"""
             CREATE VIEW pairs AS
@@ -433,6 +576,14 @@ class Results:
             LEFT JOIN (SELECT ligand_idx, n_heavy FROM ligands) AS l ON l.ligand_idx = p.ligand_idx{pb_join}""")
 
     # --- ligands ---------------------------------------------------------------------------------------------------
+
+    def _ligand_row(self, name, protein, i, columns):
+        """First matching metadata row for a single view, without materializing a full DataFrame."""
+        for path in self._part_files(name, protein):
+            rows = pq.read_table(path, columns=columns, filters=[("ligand_idx", "=", i)], partitioning=None)
+            if len(rows):
+                return rows.slice(0, 1).to_pylist()[0]
+        return None
 
     def _load_ligand_index(self):
         if self._ligand_ids is None:
@@ -467,13 +618,41 @@ class Results:
 
     # --- poses and structures --------------------------------------------------------------------------------------
 
+    def _close_reader(self, pid: str) -> None:
+        del self._reader_signatures[pid]
+        self._readers.pop(pid).close()
+
     def _reader(self, pid: str) -> posefile.Reader:
-        reader = self._readers.pop(pid, None)
-        if reader is None:
-            reader = posefile.Reader(os.path.join(self.path, "poses", f"{pid}.poses"))
-            while len(self._readers) >= MAX_OPEN_POSE_FILES:
-                self._readers.popitem(last=False)[1].close()
+        path = os.path.join(self.path, "poses", f"{pid}.poses")
+        if pid in self._readers:
+            try:
+                current = _pose_signature(os.stat(path))
+            except OSError:
+                self._close_reader(pid)
+                raise
+            if current == self._reader_signatures[pid]:
+                self._readers.move_to_end(pid)
+                return self._readers[pid]
+            self._close_reader(pid)
+
+        # A commit can replace the path while Reader loads the index. Check the actual open file.
+        for _ in range(3):
+            reader = posefile.Reader(path)
+            try:
+                signature = _pose_signature(os.fstat(reader.f.fileno()))
+                if signature == _pose_signature(os.stat(path)):
+                    break
+            except BaseException:
+                reader.close()
+                raise
+            reader.close()
+        else:
+            raise OSError(f"pose file changed repeatedly while opening: {path}")
+
+        while len(self._readers) >= MAX_OPEN_POSE_FILES:
+            self._close_reader(next(iter(self._readers)))
         self._readers[pid] = reader
+        self._reader_signatures[pid] = signature
         return reader
 
     def _block(self, protein, ligand, pocket) -> bytes:
@@ -553,57 +732,46 @@ class Results:
         """Write every mode as a row of the legacy ``combined_results.csv`` (``COMBINED_COLUMNS``; ``protein`` is
         ``<protein_id>-pocket<k>``, ``molecule_name`` the ligand_id); returns the path. Rows are in protein, pocket,
         ligand_idx, mode order; scores are written as the engine printed them."""
-        ids = self._load_ligand_index()
         pids = self._protein_ids(protein)
         path = os.path.abspath(os.path.expanduser(os.fspath(path)))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.tmp-{os.getpid()}"
-        try:
-            with open(tmp, "w", newline="", encoding="utf-8") as f:
-                csv.writer(f, lineterminator="\n").writerow(COMBINED_COLUMNS)
-                for pid in pids:
-                    m = self.modes(pid, columns=["ligand_idx", "pocket", "mode", "affinity", "rmsd_lb", "rmsd_ub"])
-                    if m.empty:
-                        continue
-                    m = m.sort_values(["pocket", "ligand_idx", "mode"], kind="stable")
-                    pocket = m["pocket"].to_numpy().astype(np.int64)
+        with _csv_output(path, COMBINED_COLUMNS) as f:
+            ids = None
+            for pid in pids:
+                files = self._part_files("modes", pid)
+                if not files:
+                    continue
+                part, = files
+                for m in _mode_batches(part):
+                    if ids is None:
+                        ids = _export_ligands(self._dir.ligands_file)["ligand_id"].combine_chunks()
+                    pocket = m["pocket"].to_numpy()
                     df = pd.DataFrame({
                         "protein": [f"{pid}-pocket{k}" for k in pocket],
-                        "molecule_name": ids[m["ligand_idx"].to_numpy()],
+                        "molecule_name": ids.take(m["ligand_idx"]).to_numpy(zero_copy_only=False),
                         "affinity (kcal/mol)": short_floats(m["affinity"]),
                         "dist from rmsd l.b.": short_floats(m["rmsd_lb"]),
                         "dist from rmsd u.b.": short_floats(m["rmsd_ub"]),
-                        "mode": m["mode"].to_numpy().astype(np.int64),
+                        "mode": m["mode"].to_numpy(),
                         "pocket rank": pocket,
                     })
-                    _to_csv(df, f, header=False, index=False)
-            os.replace(tmp, path)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+                    df.to_csv(f, header=False, index=False, lineterminator="\n")
         return path
 
     def _best_csv(self, path, pids) -> str:
-        frames = []
-        for pid in pids:
-            p = self.pairs(pid, columns=list(BEST_COLUMNS))
-            for col in ("vina", "rmsd_lb", "rmsd_ub"):
-                p[col] = short_floats(p[col])
-            for col in ("best_pocket", "best_mode"):  # -1 = no pose
-                p[col] = p[col].astype("Int64").mask(p[col] < 1)
-            frames.append(p)
-        df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=list(BEST_COLUMNS))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        _to_csv(df, path, index=False)
+        with _csv_output(path, BEST_COLUMNS) as f:
+            writer = csv.writer(f, lineterminator="\n")
+            for pid in pids:
+                files = self._part_files("pairs", pid)
+                if not files:
+                    continue
+                for batch in _pair_batches(files, self._posebusters_files(pid)):
+                    _write_best_batch(batch, writer)
         return path
 
-    def _file_stems(self) -> np.ndarray:
+    @staticmethod
+    def _file_stems(ids) -> np.ndarray:
         """A file-name-safe, case-insensitively unique stem of at most ``MAX_STEM`` characters (+ a ``_<i>`` suffix
         when needed) per ligand_idx."""
-        ids = self._load_ligand_index()
         stems, seen = np.empty(len(ids), dtype=object), set()
         for i, lig in enumerate(ids):
             stem = _UNSAFE_CHARS.sub("_", str(lig))[:MAX_STEM]
@@ -621,6 +789,9 @@ class Results:
 
     def export(self, out_dir, what: str = "best", fmt: str = "sdf", protein: ProteinArg = None) -> List[str]:
         """Write poses or tables as plain files under ``out_dir``; returns the paths written.
+
+        SDF and PDBQT exports read ligand metadata once per call and process protein tables in batches.
+        Ligand file names and the list of written paths still grow with the size of the export.
 
         - ``fmt="sdf"``: ``what="best"`` the stored highest-affinity pose per protein x ligand
           (``<protein_id>/<protein_id>-pocket<k>-<ligand>_best.sdf``); ``what="all"`` every mode of every engine
@@ -641,7 +812,10 @@ class Results:
                 return [self.to_combined_csv(os.path.join(out, "combined_results.csv"), pids)]
             return [self._best_csv(os.path.join(out, "best_poses.csv"), pids)]
         os.makedirs(out, exist_ok=True)
-        stems = self._file_stems()
+        if not pids:
+            return []
+        ligands = _export_ligands(self._dir.ligands_file, smiles=what == "all" and fmt == "sdf")
+        stems = self._file_stems(ligands["ligand_id"].to_numpy())
         written: List[str] = []
         failed: Dict[str, int] = {}
         for pid in pids:
@@ -650,7 +824,7 @@ class Results:
             elif fmt == "pdbqt":
                 self._export_blocks(out, pid, stems, written)
             else:
-                self._export_all_sdf(out, pid, stems, written, failed)
+                self._export_all_sdf(out, pid, stems, written, failed, ligands)
         if failed:
             logger.warning("export: %d pose(s) not converted to SDF (%s)", sum(failed.values()),
                            ", ".join(f"{k}: {v}" for k, v in sorted(failed.items())))
@@ -664,45 +838,50 @@ class Results:
             f.write(data)
         written.append(path)
 
+    def _pose_rows(self, name, pid, columns):
+        """Yield projected rows in file order, including across Parquet row groups."""
+        for path in self._part_files(name, pid):
+            with pq.ParquetFile(path) as part:
+                for batch in part.iter_batches(batch_size=_POSE_BATCH_SIZE, columns=columns):
+                    yield from zip(*(batch[c].to_pylist() for c in columns), strict=True)
+
     def _export_best(self, out, pid, fmt, stems, written):
-        pairs = self.pairs(pid, columns=["ligand_idx", "best_pocket", "best_mode", "top_length"])
+        columns = ["ligand_idx", "best_pocket", "top_length" if fmt == "sdf" else "best_mode"]
         reader = self._reader(pid)
-        for i, k, mode, top_length in pairs.itertuples(index=False):
-            if k < 1 or (fmt == "sdf" and not top_length):
+        for i, k, value in self._pose_rows("pairs", pid, columns):
+            if k < 1 or (fmt == "sdf" and not value):
                 continue
             path = os.path.join(out, pid, f"{pid}-pocket{k}-{stems[i]}_best.{fmt}")
             if fmt == "sdf":
-                self._write(path, reader.top(int(i)), written)
+                self._write(path, reader.top(i), written)
             else:
-                self._write(path, pdbqt.model(reader.modes(int(i), int(k)), int(mode)), written)
+                self._write(path, pdbqt.model(reader.modes(i, k), value), written)
 
     def _export_blocks(self, out, pid, stems, written):
-        runs = self.pocket_runs(pid, columns=["ligand_idx", "pocket", "length"])
         reader = self._reader(pid)
-        for i, k, length in runs.itertuples(index=False):
+        for i, k, length in self._pose_rows("pocket_runs", pid, ["ligand_idx", "pocket", "length"]):
             if length:
                 self._write(os.path.join(out, pid, f"{pid}-pocket{k}-{stems[i]}_out.pdbqt"),
-                            reader.modes(int(i), int(k)), written)
+                            reader.modes(i, k), written)
 
-    def _export_all_sdf(self, out, pid, stems, written, failed):
+    def _export_all_sdf(self, out, pid, stems, written, failed, ligands):
         from .. import convert
 
-        smiles = self.ligands(columns=["ligand_idx", "smiles_docked"]).set_index("ligand_idx")["smiles_docked"]
-        ids = self._load_ligand_index()
-        runs = self.pocket_runs(pid, columns=["ligand_idx", "pocket", "status", "length"])
+        ids, smiles = ligands["ligand_id"], ligands["smiles_docked"]
+        columns = ["ligand_idx", "pocket", "status", "length"]
         reader = self._reader(pid)
-        for i, k, status, length in runs.itertuples(index=False):
+        for i, k, status, length in self._pose_rows("pocket_runs", pid, columns):
             if status != "ok" or not length:
                 continue
-            smi = smiles.get(i)
-            block = reader.modes(int(i), int(k))
+            smi, lid = smiles[i].as_py(), ids[i].as_py()
+            block = reader.modes(i, k)
             records = []
             for m in pdbqt.parse_modes(block):
                 if not isinstance(smi, str) or not smi:
                     failed["no SMILES"] = failed.get("no SMILES", 0) + 1
                     continue
                 # the fields of the best-pose SDFs (pipeline.run_atlas, importer)
-                props = {"_Name": ids[i], "protein_id": pid, "ligand_idx": int(i), "pocket": int(k), "mode": m.mode,
+                props = {"_Name": lid, "protein_id": pid, "ligand_idx": i, "pocket": k, "mode": m.mode,
                          "affinity": m.affinity}
                 sdf, sdf_status = convert.pose_to_sdf(block[m.raw_offset:m.raw_offset + m.raw_length], smi, props)
                 if sdf:

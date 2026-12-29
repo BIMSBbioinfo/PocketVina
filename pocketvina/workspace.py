@@ -41,7 +41,7 @@ import pandas as pd
 
 from . import pdbqt
 from .io import sas
-from .io.results import Results, short_floats
+from .io.results import _DOCKED, Results, short_floats
 from .selection import Selection, name_part
 
 logger = logging.getLogger(__name__)
@@ -206,7 +206,6 @@ def _initial(sel: Optional[Selection], pid: str, docked: List[int]) -> dict:
 
 _ROW_COLUMNS = ["protein_id", "ligand_idx", "vina", "best_pocket", "best_mode", "rank", "n_tied", "protein_rank",
                 "n_tied_proteins", "n_proteins"]
-_DOCKED = "best_pocket >= 1 AND NOT isnan(vina)"  # a pair with a pose: the rows of best_scores()
 
 
 def _listed(res: Results, pids: Sequence[str], max_ligands: Optional[int], selection: Optional[Selection]):
@@ -310,22 +309,42 @@ def _listed(res: Results, pids: Sequence[str], max_ligands: Optional[int], selec
     return rows[_ROW_COLUMNS], n, docked, with_pose, ligands
 
 
-def _posebusters(res: Results, pids: Sequence[str]) -> dict:
-    """The PoseBusters results the run holds (``bust.bust_results``; none if it was not run, as PoseBusters is
-    optional): {(protein, ligand_idx, pocket, mode): {status, valid, passed, total, failed}}."""
-    out = {}
-    for pid in pids:
-        df = res.posebusters(pid, columns=["ligand_idx", "pocket", "mode", "pb_status", "pb_valid", "pb_mask",
-                                           "pb_na_mask", "failed_checks"])
-        if df.empty:
-            continue
-        n = len(res.posebusters_checks(pid))
-        for r in df.itertuples(index=False):
-            answered = n - bin(int(r.pb_na_mask)).count("1")
-            out[(pid, int(r.ligand_idx), int(r.pocket), int(r.mode))] = {
-                "status": r.pb_status, "valid": None if pd.isna(r.pb_valid) else bool(r.pb_valid),
-                "passed": bin(int(r.pb_mask)).count("1"), "total": max(answered, 0),
-                "failed": r.failed_checks.split(",") if isinstance(r.failed_checks, str) and r.failed_checks else []}
+def _posebusters(res: Results, rows: pd.DataFrame) -> dict:
+    """PoseBusters results for the best poses listed on the page, including any selection beyond the limit."""
+    from .io import pb
+    from .io.results import PB_JOIN
+
+    keys = rows[list(PB_JOIN)].dropna().drop_duplicates()
+    keys = keys[(keys["ligand_idx"] >= 0) & (keys["best_pocket"] > 0) & (keys["best_mode"] > 0)]
+    if keys.empty:
+        return {}
+    files = res._posebusters_files(keys["protein_id"].unique().tolist())
+    if not files:
+        return {}
+
+    import duckdb
+
+    con = duckdb.connect()
+    try:
+        pb.install(con, files, [*pb.PAIR_COLUMNS, "pb_mask", "pb_na_mask", "failed_checks"])
+        con.register("pv_pb_keys", keys)
+        checked = con.execute("""
+            SELECT pb.protein_id, pb.ligand_idx, pb.pocket, pb.mode, pb.pb_status, pb.pb_valid,
+                   pb.pb_mask, pb.pb_na_mask, pb.failed_checks
+            FROM posebusters AS pb
+            JOIN pv_pb_keys AS k ON pb.protein_id = k.protein_id AND pb.ligand_idx = k.ligand_idx
+                AND pb.pocket = k.best_pocket AND pb.mode = k.best_mode""").fetchall()
+    finally:
+        con.close()
+
+    out, counts = {}, {}
+    for pid, i, pocket, mode, status, valid, mask, na_mask, failed in checked:
+        if pid not in counts:
+            counts[pid] = len(res.posebusters_checks(pid))
+        out[pid, i, pocket, mode] = {
+            "status": status, "valid": valid, "passed": int(mask).bit_count(),
+            "total": max(counts[pid] - int(na_mask).bit_count(), 0),
+            "failed": failed.split(",") if failed else []}
     return out
 
 
@@ -344,7 +363,7 @@ def workspace_data(res: Results, proteins: Optional[Sequence[str]] = None, *, ma
     if not pids:
         raise ValueError(f"no docked protein in {res.path} yet")
     rows, n_of, docked_of, with_pose, lig = _listed(res, pids, max_ligands, selection)
-    checks = _posebusters(res, pids)
+    checks = _posebusters(res, rows)
     rows["ligand_efficiency"] = res._ligand_efficiency(rows)
     rows["vina"] = short_floats(rows["vina"])
     by_protein = {pid: g for pid, g in rows.groupby("protein_id", sort=False)}

@@ -20,6 +20,7 @@ from pocketvina import convert, pdbqt
 from pocketvina.io import results as results_mod
 from pocketvina.io import sas, tables
 from pocketvina.io.importer import import_legacy
+from pocketvina.io.pb import PoseBustersIntegrityError
 from pocketvina.io.results import COMBINED_COLUMNS, Results, short_floats
 from pocketvina.io.writer import ProteinWriter, ResultsDir
 
@@ -316,12 +317,148 @@ def test_best_scores(two_proteins, tmp_path):
                                       df[df.protein_id == PID].head(1).reset_index(drop=True))
 
 
+def _reference_ranking(r, proteins):
+    """The full DataFrame calculation, independent of the ranking query."""
+    pairs = r.pairs(proteins)
+    eligible = pairs[(pairs.best_pocket >= 1) & pairs.vina.notna()]
+    ligands = r.ligands(columns=["ligand_idx", "smiles_docked"])
+    df = eligible.merge(ligands, on="ligand_idx", how="left")
+    df = df.sort_values(["vina", "protein_id", "ligand_idx"], kind="stable").reset_index(drop=True)
+    columns = list(results_mod.BEST_SCORES_COLUMNS)
+    columns.insert(2, "smiles_docked")
+    columns.extend(c for c in ("pb_status", "pb_valid") if c in df and df[c].notna().any())
+    return df[columns]
+
+
+def test_ranked_frames_match_full_calculation(two_proteins, tmp_path):
+    """Check ties, repeated proteins, one-shot iterators and columns present only below the limit."""
+    from pocketvina import viz
+
+    path = tmp_path / "user's run=1"
+    shutil.copytree(two_proteins.path, path)
+    write_pb_part(path, PID, [(1, "molecule5", 1, 1, "invalid", False),
+                              (1, "molecule5", 1, 1, "invalid", False),
+                              (0, "molecule2", 1, 1, "valid", True)])  # wrong pocket
+    with Results(path) as r:
+        for proteins in ([PID, PID2], [PID, PID], [PID2], []):
+            expected = _reference_ranking(r, proteins)
+            scores = expected[list(results_mod.BEST_SCORES_COLUMNS)]
+            for top in (None, 0, np.int64(1), 3, 100):
+                limit = len(expected) if top is None else top
+                actual = viz.table(r, top=top, protein=iter(proteins))
+                pd.testing.assert_frame_equal(actual, expected.head(limit), check_exact=True)
+                pd.testing.assert_frame_equal(r.best_scores(iter(proteins), top), scores.head(limit), check_exact=True)
+        assert viz.table(r, top=1).pb_valid.isna().all()
+        assert viz.table(r, protein=PID).pb_status.iloc[1] == "invalid"
+        for invalid in (False, True, -1):
+            with pytest.raises(ValueError, match="top must be"):
+                r.best_scores(top=invalid)
+        with pytest.raises(TypeError):
+            r.best_scores(top=1.5)
+
+
+def test_ranking_excludes_nan_across_parquet_parts(two_proteins, tmp_path):
+    """Finite Parquet min/max statistics do not rule out NaNs in the same column."""
+    from pocketvina import viz, workspace
+
+    root = tmp_path / "results"
+    shutil.copytree(two_proteins.path, root)
+    path = root / "tables" / "pairs" / f"{PID}.parquet"
+    pairs = pq.read_table(path).to_pylist()
+    pairs[0]["vina"] = float("nan")  # positive pocket, missing score
+    pairs[1].update(vina=-999.0, best_pocket=-1)  # finite score, missing pocket
+    tables.write_table(pairs, tables.PAIRS, path)
+    with Results(root) as r:
+        expected = _reference_ranking(r, None)
+        assert expected.protein_id.tolist() == [PID2, PID2]
+        pd.testing.assert_frame_equal(viz.table(r), expected, check_exact=True)
+        scores = expected[list(results_mod.BEST_SCORES_COLUMNS)]
+        pd.testing.assert_frame_equal(r.best_scores(), scores, check_exact=True)
+        head, total = r._best_scores_head(None, 10)
+        assert total == 2
+        pd.testing.assert_frame_equal(head, scores, check_exact=True)
+        listed, counts, *_ = workspace._listed(r, [PID, PID2], 10, None)
+        assert counts == {PID: 0, PID2: 2} and listed.protein_id.tolist() == [PID2, PID2]
+
+
+def test_ranking_missing_counts_and_stored_status(res_copy):
+    from pocketvina import viz
+
+    root = Path(res_copy.path, "tables")
+    ligands = pq.read_table(root / "ligands.parquet").to_pylist()
+    ligands[0]["n_heavy"], ligands[1]["n_heavy"] = None, 0
+    tables.write_table(ligands, tables.LIGANDS, root / "ligands.parquet")
+    path = root / "pairs" / f"{PID}.parquet"
+    pairs = pq.read_table(path).to_pylist()
+    pairs[1]["pb_status"] = "timeout"
+    tables.write_table(pairs, tables.PAIRS, path)
+    df = viz.table(res_copy, top=1)
+    assert df.pb_status.tolist() == [None] and "pb_valid" not in df
+    assert res_copy.best_scores().ligand_efficiency.isna().all()
+    assert viz.table(res_copy, top=2**64).pb_status.tolist() == [None, "timeout"]
+    for row in pairs:
+        row["vina"] = float("nan")
+    tables.write_table(pairs, tables.PAIRS, path)
+    expected = _reference_ranking(res_copy, [PID])
+    assert expected.empty and "pb_status" not in expected
+    pd.testing.assert_frame_equal(viz.table(res_copy), expected, check_exact=True)
+
+
+@pytest.mark.parametrize("rich", [False, True])
+def test_rankings_materialize_only_the_requested_rows(res_copy, monkeypatch, rich):
+    import duckdb
+
+    from pocketvina import viz
+
+    path = Path(res_copy.path, "tables", "pairs", f"{PID}.parquet")
+    template = pq.read_table(path).slice(0, 1).to_pylist()[0]
+    rows = [dict(template, ligand_idx=i, ligand_id=f"mol{i}", vina=-6.3) for i in reversed(range(10000))]
+    rows += [dict(template, vina=-99.0, best_pocket=-1), dict(template, vina=float("nan"))]
+    tables.write_table(rows, tables.PAIRS, path)
+    connect = duckdb.connect
+    fetched = []
+
+    class Connection:
+        def __init__(self):
+            self.db = connect()
+
+        def __getattr__(self, name):
+            return getattr(self.db, name)
+
+        def execute(self, query, *args, **kwargs):
+            if not rich:
+                assert "count(" not in query.lower()
+            self.db.execute(query, *args, **kwargs)
+            return self
+
+        def df(self):
+            df = self.db.df()
+            fetched.append(len(df))
+            return df
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("ranking loaded a full table or unrequested metadata")
+
+    monkeypatch.setattr(duckdb, "connect", Connection)
+    monkeypatch.setattr(res_copy, "pairs", unexpected)
+    monkeypatch.setattr(res_copy, "ligands", unexpected)
+    if not rich:
+        monkeypatch.setattr(res_copy, "_posebusters_files", unexpected)
+    for n in (0, 3):
+        actual = viz.table(res_copy, top=n) if rich else res_copy.best_scores(top=n)
+        assert actual.ligand_id.tolist() == [f"mol{i}" for i in range(n)]
+        if n:
+            assert actual.ligand_efficiency.iloc[0] == 6.3 / 26
+    assert fetched == [0, 3]
+
+
 def test_best_scores_head(two_proteins, tmp_path, monkeypatch):
     """_best_scores_head (the table at the end of a run): the first n rows of best_scores() (same values, order with
     tied scores, dtypes) and its number of rows, read with DuckDB, not by loading every pair; also with PoseBusters
     results, for some proteins, and with nothing docked."""
     pytest.importorskip("duckdb")
     df = two_proteins.best_scores()
+    assert df.protein_id.dtype == df.ligand_id.dtype == object
     path = tmp_path / "results"
     shutil.copytree(two_proteins.path, path)
     write_pb_part(path, PID, [(0, "molecule2", 2, 1, "valid", True)])
@@ -353,7 +490,7 @@ def test_results_from_the_package():
 
 def test_duckdb_pairs_view_with_posebusters(two_proteins, tmp_path):
     """pb_status / pb_valid of the PoseBusters row of the best pose, joined as pairs() does: rows of other poses do
-    not count (pb_status stays the pairs table's), the first row of a pose seen twice wins, and parts that do not
+    not count (pb_status stays the pairs table's), identical checks count once, and parts that do not
     match the protein's pose file are left out."""
     pytest.importorskip("duckdb")
     path = tmp_path / "results"
@@ -363,7 +500,7 @@ def test_duckdb_pairs_view_with_posebusters(two_proteins, tmp_path):
     k5, m5 = (int(v) for v in best.loc[(PID, 1), ["best_pocket", "best_mode"]])
     k10, m10 = (int(v) for v in best.loc[(PID, 2), ["best_pocket", "best_mode"]])  # no pose
     write_pb_part(path, PID, [(0, "molecule2", k2, m2, "valid", True),
-                              (0, "molecule2", k2, m2, "invalid", False),  # the same pose again: ignored
+                              (0, "molecule2", k2, m2, "valid", True),  # an identical repeat
                               (1, "molecule5", k5, m5 + 1, "invalid", False),  # another pose
                               (2, "molecule10", k10, m10, "no_pose", None)])
     write_pb_part(path, PID2, [(1, "molecule5", k5, m5, "timeout", None), (0, "molecule2", k2, m2, "invalid", False)])
@@ -377,7 +514,7 @@ def test_duckdb_pairs_view_with_posebusters(two_proteins, tmp_path):
                                                                    "pb_valid"]])] == sorted([
             (PID, 0, "valid", True), (PID, 1, None, None), (PID, 2, "no_pose", None),
             (PID2, 0, "invalid", False), (PID2, 1, "timeout", None), (PID2, 2, None, None)])
-        assert con.execute("SELECT count(*) FROM posebusters").fetchone() == (6,)
+        assert con.execute("SELECT count(*) FROM posebusters").fetchone() == (5,)
         assert con.execute("SELECT count(*) FROM pairs WHERE pb_valid").fetchone() == (1,)
 
     # a part made from another pose file (the protein was docked again since): left out, as by pairs()
@@ -391,9 +528,8 @@ def test_duckdb_pairs_view_with_posebusters(two_proteins, tmp_path):
         assert got[got.protein_id == PID2].pb_status.isna().all()
 
 
-def test_duckdb_pairs_view_first_part_wins(two_proteins, tmp_path):
-    """A pose found in two PoseBusters parts takes the row of the first part in protein order, as pairs() does,
-    even when that row comes later in its file than the other part's row."""
+def test_posebusters_rejects_misplaced_checks(two_proteins, tmp_path):
+    """The owner is the protein named by the part, independently of selection order."""
     pytest.importorskip("duckdb")
     path = tmp_path / "results"
     shutil.copytree(two_proteins.path, path)
@@ -409,11 +545,12 @@ def test_duckdb_pairs_view_first_part_wins(two_proteins, tmp_path):
                                  pb_na_mask=0) for p, mode, status, valid in rows],
                            tables.POSEBUSTERS, folder / f"{pid}.parquet")
     with Results(path) as r:
-        want = _sorted_pairs(r.pairs())
-        got = _sorted_pairs(r.duckdb().execute("SELECT * FROM pairs").fetchdf())
-        assert _plain_values(got) == _plain_values(want)
-        row = got[(got.protein_id == PID) & (got.ligand_idx == 0)]
-        assert (row.pb_status.tolist(), row.pb_valid.isna().tolist()) == (["error"], [True])
+        for read in (r.pairs, r.duckdb, r.posebusters, lambda: r.pairs([PID, PID2])):
+            with pytest.raises(PoseBustersIntegrityError, match="wrong-owner") as exc:
+                read()
+            assert exc.value.protein == PID2 and exc.value.key == (PID, 0, k, m)
+        assert r.pairs(PID).pb_status.iloc[0] == "valid"
+        assert len(r.posebusters(PID)) == 1
 
 
 def test_empty_results(tmp_path):
@@ -423,6 +560,10 @@ def test_empty_results(tmp_path):
     with Results(rd.path) as r:
         assert r.proteins() == []
         assert len(r.modes()) == 0 and list(r.modes().columns) == tables.MODES.names
+        for read in (r.modes, r.posebusters):
+            projected = read(columns=["uniprot", "protein_id"])
+            assert projected.empty and list(projected.columns) == ["uniprot", "protein_id"]
+            assert projected.uniprot.dtype == projected.protein_id.dtype == object
         header, rows = csv_rows(r.to_combined_csv(tmp_path / "c.csv"))
         assert header == list(COMBINED_COLUMNS) and rows == []
         assert r.export(tmp_path / "out", "all", "pdbqt") == []
@@ -491,16 +632,135 @@ def test_two_proteins(two_proteins, real_run, tmp_path):
     assert len(one) == 36
 
 
+def _commit_poses(res, tmp_path, score, sdf):
+    block = fe.render_pdbqt("ROOT\nENDROOT\nTORSDOF 0\n", [(score, 0.0, 0.0)]).encode()
+    # Store uncompressed gzip members so equal-length payloads give equal-length files.
+    with ProteinWriter(PID, len(NAMES), [1], 1, tmp_path / "staging", {}, gzip_level=0) as writer:
+        writer.add_run(0, NAMES[0], 1, block, "ok")
+        staged = writer.finalize(lambda i, k, model: (sdf, "ok"))
+        ResultsDir(res.path).commit(PID, staged, writer.summary)
+    return block
+
+
+@pytest.mark.parametrize("first", ["block", "sdf", "export"])
+def test_pose_reader_after_recommit(res_copy, tmp_path, first):
+    """The same Results instance must read the committed file even when size and mtime match."""
+    r = res_copy
+    path = Path(r.path, "poses", f"{PID}.poses")
+    original = _commit_poses(r, tmp_path, -7.0, b"old pose\n$$$$\n")
+    assert r.pose_block(PID, 0, 1).encode() == original
+    previous = r._readers[PID]
+    before = path.stat()
+
+    sdf = b"new pose\n$$$$\n"
+    block = _commit_poses(r, tmp_path, -8.0, sdf)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert not os.path.samestat(before, after)
+    assert (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns)
+    assert r.modes(PID)["affinity"].tolist() == [-8.0]
+    if first == "sdf":
+        assert r.top_sdf(PID, 0).encode() == sdf
+    elif first == "export":
+        exported, = r.export(tmp_path / "export", "best", "sdf", PID)
+        assert Path(exported).read_bytes() == sdf
+    assert r.pose_block(PID, 0, 1).encode() == block
+    assert r.pose_model(PID, 0, 1, 1).encode() == pdbqt.model(block, 1)
+    assert r.top_sdf(PID, 0).encode() == sdf
+    assert previous.f.closed
+    current = r._readers[PID]
+    assert r.top_sdf(PID, 0).encode() == sdf and r._readers[PID] is current
+
+
+def test_pose_reader_after_rewrite(res_copy, tmp_path):
+    """A rewrite can keep the same inode and size while changing the contents."""
+    r = res_copy
+    path = Path(r.path, "poses", f"{PID}.poses")
+    _commit_poses(r, tmp_path, -7.0, b"old pose\n$$$$\n")
+    saved = tmp_path / "saved.poses"
+    path.replace(saved)
+    _commit_poses(r, tmp_path, -8.0, b"new pose\n$$$$\n")
+    assert r.top_sdf(PID, 0) == "new pose\n$$$$\n"
+    before = path.stat()
+    shutil.copyfile(saved, path)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+    assert os.path.samestat(before, path.stat()) and before.st_size == path.stat().st_size
+    assert r.top_sdf(PID, 0) == "old pose\n$$$$\n"
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_pose_reader_recovers_after_failed_refresh(res_copy, tmp_path, monkeypatch, missing):
+    r = res_copy
+    path = Path(r.path, "poses", f"{PID}.poses")
+    original = r.pose_block(PID, 0, 1)
+    cached = r._readers[PID]
+    backup = tmp_path / "original.poses"
+    path.replace(backup)
+    with monkeypatch.context() as patch:
+        if not missing:
+            shutil.copyfile(backup, path)
+
+            def denied(path):
+                raise PermissionError(path)
+
+            patch.setattr(results_mod.posefile, "Reader", denied)
+        with pytest.raises(FileNotFoundError if missing else PermissionError):
+            r.top_sdf(PID, 0)
+    assert cached.f.closed and PID not in r._readers and PID not in r._reader_signatures
+    backup.replace(path)
+    assert r.pose_block(PID, 0, 1) == original
+
+
+@pytest.mark.parametrize("change", ["once", "always", "remove"])
+def test_pose_reader_changed_during_open(res_copy, tmp_path, monkeypatch, change):
+    r = res_copy
+    path = Path(r.path, "poses", f"{PID}.poses")
+    saved = tmp_path / "saved.poses"
+    shutil.copyfile(path, saved)
+    reader_type = results_mod.posefile.Reader
+    opened = []
+
+    def open_and_change(filename):
+        reader = reader_type(filename)
+        opened.append(reader)
+        if change == "remove":
+            path.unlink()
+        elif change == "always" or len(opened) == 1:
+            _commit_poses(r, tmp_path, -8.0, b"replacement\n$$$$\n")
+        return reader
+
+    with monkeypatch.context() as patch:
+        patch.setattr(results_mod.posefile, "Reader", open_and_change)
+        if change == "once":
+            assert r.top_sdf(PID, 0) == "replacement\n$$$$\n"
+            assert len(opened) == 2 and opened[0].f.closed and not opened[1].f.closed
+            assert r._readers[PID] is opened[1]
+        else:
+            with pytest.raises(FileNotFoundError if change == "remove" else OSError):
+                r.top_sdf(PID, 0)
+            assert len(opened) == (1 if change == "remove" else 3)
+            assert all(reader.f.closed for reader in opened)
+            assert PID not in r._readers and PID not in r._reader_signatures
+    saved.replace(path)
+    with reader_type(path) as check:
+        assert r.pose_block(PID, 0, 1).encode() == check.modes(0, 1)
+
+
 def test_open_pose_files_are_bounded(two_proteins, monkeypatch):
     monkeypatch.setattr(results_mod, "MAX_OPEN_POSE_FILES", 1)
     r = two_proteins
     r.close()
     r.pose_block(PID, "molecule2", 1)
     first = r._readers[PID]
+    r.top_sdf(PID, "molecule2")
+    assert r._readers[PID] is first
     r.pose_block(PID2, "molecule2", 1)
+    second = r._readers[PID2]
     assert list(r._readers) == [PID2] and first.f.closed
+    assert set(r._reader_signatures) == {PID2}
     r.close()
-    assert r._readers == {} and r.pose_block(PID, "molecule2", 1)
+    assert second.f.closed and r._readers == {} and r._reader_signatures == {}
+    assert r.pose_block(PID, "molecule2", 1)
 
 
 # --- combined_results.csv and exports ------------------------------------------------------------------------------
@@ -520,18 +780,10 @@ def test_combined_csv_without_smiles(real_run, tmp_path):
         assert csv_rows(r.to_combined_csv(tmp_path / "c.csv")) == csv_rows(real_run.combined_csv)
 
 
-def test_csv_exports_with_old_pandas(res, real_run, tmp_path, monkeypatch):
-    """pandas < 1.5 has ``line_terminator``, not ``lineterminator``."""
-    to_csv = pd.DataFrame.to_csv
-
-    def old_to_csv(self, *args, **kw):
-        if "lineterminator" in kw:
-            raise TypeError("to_csv() got an unexpected keyword argument 'lineterminator'")
-        kw["lineterminator"] = kw.pop("line_terminator", None)
-        return to_csv(self, *args, **kw)
-
-    monkeypatch.setattr(pd.DataFrame, "to_csv", old_to_csv)
-    assert csv_rows(res.to_combined_csv(tmp_path / "c.csv")) == csv_rows(real_run.combined_csv)
+def test_csv_exports_use_lf(res, real_run, tmp_path):
+    combined = Path(res.to_combined_csv(tmp_path / "c.csv"))
+    assert b"\r" not in combined.read_bytes()
+    assert csv_rows(combined) == csv_rows(real_run.combined_csv)
     (best,) = res.export(tmp_path / "out", "best", "csv")
     assert b"\r" not in Path(best).read_bytes() and len(csv_rows(best)[1]) == 3
 
@@ -540,6 +792,64 @@ def test_short_floats():
     values = np.array([-5.2, 0.0, -4.0, 3.551, 9.882, -12.3, 1234.567], dtype=np.float32)
     assert short_floats(values).tolist() == [-5.2, 0.0, -4.0, 3.551, 9.882, -12.3, 1234.567]
     assert np.isnan(short_floats([np.nan])[0])
+
+
+@pytest.mark.parametrize("fmt", ["pdbqt", "sdf"])
+@pytest.mark.parametrize("what", ["best", "all"])
+def test_pose_export_streams_in_order(two_proteins, tmp_path, monkeypatch, fmt, what):
+    """Reverse the ligand file and split every protein across batches, including a repeated selection."""
+    root = tmp_path / "run=1"
+    shutil.copytree(two_proteins.path, root)
+    ligands = root / "tables" / "ligands.parquet"
+    rows = pq.read_table(ligands, partitioning=None).to_pylist()[::-1]
+    tables.write_table(rows, tables.LIGANDS, ligands)
+    table = "pairs" if what == "best" else "pocket_runs"
+    for path in (root / "tables" / table).glob("*.parquet"):
+        pq.write_table(pq.read_table(path, partitioning=None), path, row_group_size=1)
+
+    def contents(files, folder):
+        return [(Path(f).relative_to(folder), Path(f).read_bytes()) for f in files]
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    expected = contents(two_proteins.export(first, what, fmt, PID), first)
+    other = contents(two_proteins.export(second, what, fmt, PID2), second)
+    reads, sizes = [], []
+    read, batches = pq.read_table, pq.ParquetFile.iter_batches
+
+    def track(path, **kwargs):
+        reads.append((Path(path).name, kwargs["columns"]))
+        return read(path, **kwargs)
+
+    def stream(part, **kwargs):
+        for batch in batches(part, **kwargs):
+            sizes.append(len(batch))
+            yield batch
+
+    monkeypatch.setattr(pq, "read_table", track)
+    monkeypatch.setattr(pq.ParquetFile, "iter_batches", stream)
+    monkeypatch.setattr(results_mod, "_POSE_BATCH_SIZE", 2)
+    with Results(root) as r:
+        out = tmp_path / "out"
+        actual = r.export(out, what, fmt, iter([PID, PID2, PID]))
+        assert contents(actual, out) == expected + other + expected
+        columns = ["ligand_idx", "ligand_id"]
+        if (what, fmt) == ("all", "sdf"):
+            columns.append("smiles_docked")
+        assert reads == [("ligands.parquet", columns)]
+        assert max(sizes) <= 2 and sum(sizes) == (9 if what == "best" else 18)
+        assert r._ligand_index is None
+        reads.clear()
+        assert r.export(out, what, fmt, []) == [] and not reads
+
+
+def test_pose_export_rejects_duplicate_ligand_indices(res_copy, tmp_path):
+    path = Path(res_copy.path, "tables", "ligands.parquet")
+    rows = pq.read_table(path).to_pylist()
+    rows[1]["ligand_idx"] = rows[0]["ligand_idx"]
+    tables.write_table(rows, tables.LIGANDS, path)
+    with pytest.raises(ValueError, match="one ligand per ligand_idx"):
+        res_copy.export(tmp_path / "out", "all", "pdbqt")
+    assert not list((tmp_path / "out").rglob("*.pdbqt"))
 
 
 def test_export_pdbqt(res, real_run, tmp_path):
@@ -603,6 +913,122 @@ def test_export_csv(res, real_run, tmp_path):
     ])
 
 
+@pytest.mark.parametrize("what, filename, columns", [
+    ("best", "best_poses.csv", results_mod.BEST_COLUMNS),
+    ("all", "combined_results.csv", COMBINED_COLUMNS),
+])
+def test_csv_streams_batches_in_protein_order(two_proteins, tmp_path, monkeypatch, what, filename, columns):
+    r = two_proteins
+    first, = r.export(tmp_path / "first", what, "csv", PID)
+    second, = r.export(tmp_path / "second", what, "csv", PID2)
+    header = (",".join(columns) + "\n").encode()
+    expected = header + b"".join(Path(f).read_bytes().removeprefix(header) for f in (first, second, first))
+    writes = []
+    owner, method = (results_mod, "_write_best_batch") if what == "best" else (pd.DataFrame, "to_csv")
+    original = getattr(owner, method)
+
+    def track(frame, file, **kwargs):
+        writes.append(len(frame))
+        return original(frame, file, **kwargs)
+
+    monkeypatch.setattr(results_mod, "_CSV_BATCH_SIZE", 2)
+    monkeypatch.setattr(owner, method, track)
+    path, = r.export(tmp_path, what, "csv", iter([PID, PID2, PID]))
+    assert path == str(tmp_path / filename)
+    assert Path(path).read_bytes() == expected
+    assert max(writes) <= 2 and sum(writes) == (9 if what == "best" else 108)
+    r.export(tmp_path, what, "csv", [])
+    assert Path(path).read_bytes() == header
+
+
+@pytest.mark.parametrize("what, filename", [("best", "best_poses.csv"), ("all", "combined_results.csv")])
+@pytest.mark.parametrize("failure", ["write", "replace"])
+def test_csv_failure_keeps_destination(two_proteins, tmp_path, monkeypatch, what, filename, failure):
+    out = tmp_path / "export"
+    out.mkdir()
+    target = out / filename
+    target.write_bytes(b"previous export\n")
+    target.chmod(0o600)
+    owner, method = (results_mod, "_write_best_batch") if what == "best" else (pd.DataFrame, "to_csv")
+    original = getattr(owner, method)
+
+    def fail_write(frame, file, **kwargs):
+        original(frame, file, **kwargs)
+        raise OSError("injected write failure")
+
+    def fail_replace(src, dst):
+        assert Path(src).parent == out and Path(dst) == target
+        assert Path(src).read_bytes().endswith(b"\n")
+        raise OSError("injected replace failure")
+
+    with monkeypatch.context() as patch:
+        if failure == "write":
+            patch.setattr(owner, method, fail_write)
+        else:
+            patch.setattr(os, "replace", fail_replace)
+        with pytest.raises(OSError, match=f"injected {failure} failure"):
+            two_proteins.export(out, what, "csv")
+    assert target.read_bytes() == b"previous export\n"
+    assert list(out.iterdir()) == [target]
+    two_proteins.export(out, what, "csv")
+    assert target.read_bytes() != b"previous export\n"
+    assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_best_csv_matches_dataframe_format(res_copy, tmp_path, monkeypatch):
+    """Keep the original CSV bytes for missing fields, short decimals and quoted identifiers."""
+    path = Path(res_copy.path, "tables", "pairs", f"{PID}.parquet")
+    rows = pq.read_table(path).to_pylist()
+    rows[0].update(ligand_id='α, "quoted"\nline two', vina=-5.2, rmsd_lb=-0.0, rmsd_ub=1e-6)
+    rows[1].update(ligand_id="001", vina=-4.0, rmsd_lb=0.0, rmsd_ub=1234.567, pb_status="timeout")
+    rows[2].update(best_pocket=-1, best_mode=0, vina=np.nan, rmsd_lb=np.nan, rmsd_ub=np.nan)
+    tables.write_table(rows, tables.PAIRS, path)
+    expected = res_copy.pairs(PID, columns=list(results_mod.BEST_COLUMNS))
+    for col in ("vina", "rmsd_lb", "rmsd_ub"):
+        expected[col] = short_floats(expected[col])
+    for col in ("best_pocket", "best_mode"):
+        expected[col] = expected[col].astype("Int64").mask(expected[col] < 1)
+    monkeypatch.setattr(results_mod, "_CSV_BATCH_SIZE", 2)
+    dest, = res_copy.export(tmp_path, fmt="csv")
+    assert Path(dest).read_bytes() == expected.to_csv(index=False, lineterminator="\n").encode()
+
+
+def test_best_csv_preserves_check_order_and_quoting(res_copy, tmp_path, monkeypatch):
+    path = Path(res_copy.path, "tables", "pairs", f"{PID}.parquet")
+    pairs = pq.read_table(path).to_pylist()
+    name = 'ligand, "α"\nline two'
+    pairs[0]["ligand_id"] = name
+    pairs[1]["pb_status"] = "timeout"
+    tables.write_table(pairs[::-1], tables.PAIRS, path)
+    write_pb_part(res_copy.path, PID, [(0, name, 2, 1, "invalid", False), (0, name, 2, 1, "invalid", False),
+                                       (1, "molecule5", 2, 1, "valid", True)])
+    monkeypatch.setattr(results_mod, "_CSV_BATCH_SIZE", 1)
+    dest, = res_copy.export(tmp_path, fmt="csv")
+    with open(dest, encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [row["ligand_id"] for row in rows] == ["molecule10", "molecule5", name]
+    assert [row["pb_status"] for row in rows] == ["", "timeout", "invalid"]
+    assert rows[-1]["vina"] == "-6.3" and rows[0]["best_pocket"] == ""
+
+
+def test_combined_csv_sorts_across_batches(res_copy, tmp_path, monkeypatch):
+    root = Path(res_copy.path, "tables")
+    part = root / "modes" / f"{PID}.parquet"
+    rows = pq.read_table(part).to_pylist()[::-1]
+    rows.append(dict(rows[0], affinity=-2.75))  # repeated sort key, preserve the order of the file
+    tables.write_table(rows, tables.MODES, part)
+    ligands = pq.read_table(root / "ligands.parquet").to_pylist()[::-1]
+    tables.write_table(ligands, tables.LIGANDS, root / "ligands.parquet")
+    expected = Path(res_copy.to_combined_csv(tmp_path / "small.csv")).read_bytes()
+    monkeypatch.setattr(results_mod, "_CSV_BATCH_SIZE", 3)
+    actual = Path(res_copy.to_combined_csv(tmp_path / "large.csv")).read_bytes()
+    assert actual == expected
+    parsed = list(csv.reader(io.StringIO(actual.decode())))[1:]
+    assert parsed[-1][2] == "-2.75"
+    assert [row[1] for row in parsed] == [NAMES[r["ligand_idx"]] for r in sorted(
+        rows, key=lambda row: (row["pocket"], row["ligand_idx"], row["mode"]))]
+
+
 def test_export_rejects(res, tmp_path):
     with pytest.raises(ValueError, match="what"):
         res.export(tmp_path, "top", "sdf")
@@ -658,3 +1084,42 @@ def test_export_file_names_of_long_ligand_ids(tmp_path):
         assert sorted(names) == sorted([f"prot-pocket1-{stem}_best.pdbqt", f"prot-pocket1-{stem}_1_best.pdbqt",
                                         "prot-pocket1-short_best.pdbqt"])
         assert len(r.export(tmp_path / "out", "best", "sdf")) == 3
+
+
+def test_posebusters_conflict_outside_display_and_csv_atomicity(res_copy, tmp_path):
+    from pocketvina import viz, workspace
+
+    # The second ligand is below the display limit. Only its diagnostic text differs.
+    part = write_pb_part(res_copy.path, PID, [(0, "molecule2", 2, 1, "valid", True),
+                                             (1, "molecule5", 1, 1, "error", None)])
+    rows = pq.read_table(part).to_pylist()
+    with res_copy.duckdb() as previous:
+        tables.write_table([*rows, dict(rows[1], error="different")], tables.POSEBUSTERS, part)
+        assert previous.execute("SELECT count(*) FROM posebusters").fetchone() == (2,)
+    original = part.read_bytes()
+    output = tmp_path / "best_poses.csv"
+    output.write_bytes(b"existing export")
+    for read in (lambda: res_copy.posebusters(columns=["pb_status"]), lambda: res_copy.table("posebusters"),
+                 lambda: res_copy.pairs(columns=["pb_valid"]), res_copy.duckdb,
+                 lambda: viz.table(res_copy, top=1), lambda: workspace.workspace_data(res_copy, max_ligands=1),
+                 lambda: res_copy.export(tmp_path, what="best", fmt="csv")):
+        with pytest.raises(PoseBustersIntegrityError, match="conflicting-records") as exc:
+            read()
+        assert exc.value.key == (PID, 1, 1, 1)
+    assert part.read_bytes() == original and output.read_bytes() == b"existing export"
+    assert len(res_copy.pairs(columns=["ligand_idx"])) == 3
+    assert len(res_copy.best_scores(top=1)) == 1
+    assert res_copy.posebusters_checks(PID) == []
+    old = pq.read_table(part).replace_schema_metadata({results_mod.PB_POSES_META: b"old"})
+    pq.write_table(old, part)
+    assert res_copy.table("posebusters").empty and res_copy.posebusters().empty
+    assert "pb_valid" not in res_copy.pairs()
+
+
+def test_posebusters_misplaced_row_cannot_hide_behind_valid_copy(res_copy):
+    part = write_pb_part(res_copy.path, PID, [(0, "molecule2", 2, 1, "valid", True)])
+    row, = pq.read_table(part).to_pylist()
+    tables.write_table([row, dict(row, protein_id=PID2)], tables.POSEBUSTERS, part)
+    with pytest.raises(PoseBustersIntegrityError, match="wrong-owner") as exc:
+        res_copy.posebusters(columns=[])
+    assert exc.value.key == (PID2, 0, 2, 1) and exc.value.protein == PID

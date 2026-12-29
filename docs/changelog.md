@@ -13,6 +13,9 @@
 
 ### Changed
 
+- CSV, SDF and PDBQT exports now process records in batches. CSV files are replaced only after a successful export.
+  Ranked queries limit rows before loading them into pandas, and open results pick up replaced pose files.
+- PoseBusters readers ignore identical duplicate checks and report conflicting records. Rankings exclude missing scores.
 - PocketVina requires pandas 3.1.2 or later and PyArrow 23 or later. Result tables keep
   missing text as `None` and preserve the existing Parquet format.
 - PocketVina requires Python 3.12 or later.

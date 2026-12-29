@@ -18,6 +18,7 @@ import shutil
 import sys
 import types
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
@@ -28,7 +29,7 @@ import pytest
 from pocketvina import PocketVinaConfig, PocketVinaGPU, pdbqt, workspace
 from pocketvina.bust import _protein_pdb
 from pocketvina.io.importer import import_legacy
-from pocketvina.io.results import Results, short_floats
+from pocketvina.io.results import PB_CHECKS_META, PB_POSES_META, Results, short_floats
 from pocketvina.selection import name_part
 from test_io_results import PID2, add_receptor_copy, write_pb_part
 
@@ -243,6 +244,129 @@ def test_data_of_several_proteins_with_posebusters_only_where_checked(two):
     extra = workspace.workspace_data(two, [PID], max_ligands=1, selection=sel)
     assert [(r["lig"], r["rank"]) for r in extra["proteins"][0]["rows"]] == [(0, 1), (1, 2)]
     assert set(extra["ligands"]) == {"0", "1"}
+
+
+def test_page_reads_only_listed_checks(two, tmp_path, monkeypatch):
+    import duckdb
+
+    path = tmp_path / "run=1"
+    shutil.copytree(two.path, path)
+    expected = workspace.workspace_data(two, max_ligands=1)
+    extra = [(i, f"extra{i}", 2, 1, "invalid", False) for i in range(1000, 6000)]
+    write_pb_part(path, PID, [(0, "molecule2", 2, 1, "valid", True),
+                              (0, "molecule2", 1, 1, "invalid", False),
+                              (0, "molecule2", 2, 2, "invalid", False),
+                              (1, "molecule5", 1, 1, "invalid", False)] + extra)
+    write_pb_part(path, PID2, [(1, "molecule5", 2, 1, "valid", True)] + extra)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("the page loaded a full PoseBusters table")
+
+    with Results(path) as r:
+        monkeypatch.setattr(r, "posebusters", unexpected)
+        assert workspace.workspace_data(r, max_ligands=1) == expected
+        rows = workspace._listed(r, [PID, PID2], 1, None)[0]
+        connect = duckdb.connect
+        fetched = []
+
+        class Connection:
+            def __init__(self):
+                self.db = connect()
+
+            def __getattr__(self, name):
+                return getattr(self.db, name)
+
+            def execute(self, *args, **kwargs):
+                self.db.execute(*args, **kwargs)
+                return self
+
+            def fetchall(self):
+                result = self.db.fetchall()
+                fetched.append(len(result))
+                return result
+
+        monkeypatch.setattr(duckdb, "connect", Connection)
+        checks = workspace._posebusters(r, pd.concat([rows, rows], ignore_index=True))
+        assert set(checks) == {(PID, 0, 2, 1)}
+        assert fetched == [1]
+
+
+def test_page_check_masks_and_selected_pose(two, tmp_path):
+    path = tmp_path / "run=1"
+    shutil.copytree(two.path, path)
+    for pid, checks in [(PID, ["a", "b", "c", "d"]), (PID2, ["a", "b"])]:
+        part = write_pb_part(path, pid, [(0, "molecule2", 2, 1, "invalid", False),
+                                         (1, "molecule5", 1, 1 if pid == PID else 2, "timeout", None)])
+        table = pq.read_table(part, partitioning=None)
+        for column, values in [("pb_mask", [1, 0]), ("pb_na_mask", [0, 15]),
+                               ("failed_checks", ["b,c,d" if pid == PID else "b", None])]:
+            field = table.schema.field(column)
+            table = table.set_column(table.schema.get_field_index(column), field, pa.array(values, type=field.type))
+        pq.write_table(table.replace_schema_metadata({PB_CHECKS_META: json.dumps(checks).encode()}), part)
+    with Results(path) as r:
+        selection = r.select(PID, "molecule5")
+        for limit, sel in [(None, None), (1, selection)]:
+            data = workspace.workspace_data(r, max_ligands=limit, selection=sel)
+            by_id = {p["id"]: [row["pb"] for row in p["rows"]] for p in data["proteins"]}
+            assert by_id[PID] == [dict(status="invalid", valid=False, passed=1, total=4, failed=["b", "c", "d"]),
+                                  dict(status="timeout", valid=None, passed=0, total=0, failed=[])]
+            other = dict(status="invalid", valid=False, passed=1, total=2, failed=["b"])
+            assert by_id[PID2] == ([other, None] if limit is None else [other])
+            assert workspace.page_payload(workspace.workspace_html(data)) == data
+            json.dumps(data, allow_nan=False)
+
+
+def test_page_rejects_conflicting_checks(two, tmp_path, monkeypatch):
+    path = tmp_path / "results"
+    shutil.copytree(two.path, path)
+    part = write_pb_part(path, PID, [(0, "molecule2", 2, 1, "valid", True)] * 1024 +
+                         [(0, "molecule2", 2, 1, "timeout", None)])
+    pq.write_table(pq.read_table(part), part, row_group_size=32)
+    other = write_pb_part(tmp_path / "other's results", PID, [(0, "molecule2", 2, 1, "invalid", False)])
+    with Results(path) as r:
+        for files in ([part], [part, other], [other, part]):
+            monkeypatch.setattr(r, "_posebusters_files", lambda protein, files=files: list(map(str, files)))
+            with pytest.raises(ValueError, match="conflicting-records"):
+                workspace.workspace_data(r, [PID], max_ligands=1)
+
+
+def test_page_skips_stale_checks(two, tmp_path):
+    path = tmp_path / "results"
+    shutil.copytree(two.path, path)
+    part = path / "tables" / "posebusters" / f"{PID}.parquet"
+    pq.write_table(pq.read_table(part).replace_schema_metadata({PB_POSES_META: b"0" * 64}), part)
+    write_pb_part(path, PID2, [(0, "molecule2", 2, 1, "valid", True)])
+    with Results(path) as r:
+        data = workspace.workspace_data(r, [PID, PID2], max_ligands=1)
+        stale, current = [p["rows"][0] for p in data["proteins"]]
+        assert stale["pb"] is None and current["pb"]["valid"] is True
+
+
+def test_page_without_listed_poses_skips_checks(two, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("no poses to look up")
+
+    monkeypatch.setattr(two, "_posebusters_files", unexpected)
+    rows = pd.DataFrame(columns=["protein_id", "ligand_idx", "best_pocket", "best_mode"])
+    assert workspace._posebusters(two, rows) == {}
+    invalid = pd.DataFrame([(PID, 0, None, 1), (PID, 0, -1, 1), (PID, 0, 2, 0),
+                            (None, 0, 2, 1), (PID, -1, 2, 1)], columns=rows.columns)
+    assert workspace._posebusters(two, invalid) == {}
+
+
+@pytest.mark.parametrize("failure", ["register", "execute", "fetchone", "fetchall"])
+def test_page_check_query_closes_on_error(two, monkeypatch, failure):
+    import duckdb
+
+    rows = workspace._listed(two, [PID], 1, None)[0]
+    con = Mock()
+    con.fetchone.return_value = None  # no integrity violation before the final fetch
+    con.execute.return_value = con
+    getattr(con, failure).side_effect = RuntimeError(failure)
+    monkeypatch.setattr(duckdb, "connect", lambda: con)
+    with pytest.raises(RuntimeError, match=failure):
+        workspace._posebusters(two, rows)
+    con.close.assert_called_once_with()
 
 
 def test_data_has_the_sas_points_where_the_results_have_them(two, monkeypatch):

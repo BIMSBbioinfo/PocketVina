@@ -161,6 +161,9 @@ pocketvina export --results results --what all --format csv --out tables
 ```
 
 In Python, use `res.export(out_dir, what=..., fmt=...)` and `res.to_combined_csv(path)`.
+Both CSV exports write batches to a temporary file in the destination folder. If an
+export fails, the previous CSV stays in place. Allow enough space for the new file
+alongside the previous one.
 
 ## Tables
 
@@ -255,6 +258,15 @@ The highest-affinity pose of each ligand in each protein.
 results they also add `pb_valid`.
 
 ### posebusters
+
+Each current protein file contains one logical record per `(protein_id, ligand_idx, pocket, mode)`.
+The `protein_id` must match the file name without the `.parquet` suffix. The `-1` values for an
+absent pose remain valid. Identical records in older files count once, in first occurrence order.
+Equality covers every column in the schema below, including masks, runtime and diagnostics, after
+conversion to the declared types. Two nulls compare equal, as do two stored NaNs. A null and a NaN
+are different. Numeric comparisons use no tolerance.
+
+See [resolving conflicting checks](posebusters.md#conflicting-checks) for recovery.
 
 Written by `pocketvina bust` or `posebusters=True`. See [PoseBusters checks](posebusters.md).
 

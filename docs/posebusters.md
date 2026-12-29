@@ -106,19 +106,63 @@ pb = Results("results").posebusters("1fbl")
 pb[["ligand_id", "pocket", "mode", "pb_status", "failed_checks"]]
 ```
 
+## Protein loading and timeouts
+
+Each worker has 600 seconds to load a protein. The timer for a pose starts
+after the worker confirms the load and receives the pose. A failed load does
+not use up a pose retry. Disabling pose timeouts leaves the load limit in place.
+
+For each protein, the workers share a limit of twice the smaller of the worker
+count and the number of poses requiring checks. For example, two workers
+checking 19 poses can have at most four failed loads. A single pose allows
+two failed loads. A timeout, a rejected protein or a worker dying during
+loading counts toward the limit. The count resets for the next protein.
+
+Workers that loaded the protein successfully can finish the queue even when
+the limit is reached. If none can continue, unresolved poses get `timeout`
+when all loads timed out, or `error` if any load failed for another reason.
+The `error` column records the cause. Completed results, `no_pose` and
+`convert_failed` rows are preserved.
+
 ## Saved results
 
 | `pb_status` | Meaning |
 | --- | --- |
 | `valid` | every check passed |
 | `invalid` | at least one check failed. `failed_checks` names them |
-| `timeout` | still running after the last timeout |
+| `timeout` | the last pose attempt timed out or repeated protein load timeouts prevented the check |
 | `error` | PoseBusters failed. The `error` column has the message |
 | `convert_failed` | the pose could not be turned into a molecule |
 | `no_pose` | the ligand has no pose in this protein |
 
 The columns `pb_mask` and `pb_na_mask` store each check as one bit: passed, or no result.
 `Results("results").posebusters_checks("1fbl")` returns the check names in bit order.
+
+(conflicting-checks)=
+### Resolving conflicting checks
+
+Each pose has one current check result. If two rows for the same pose disagree, or a row belongs
+to another protein, PocketVina raises `PoseBustersIntegrityError` (a `ValueError`) with the protein,
+file and pose key. Identical rows count once. See the [stored fields](output-format.md#posebusters).
+
+A read checks every row and column of the selected current files, even for a limited ranking or
+a page showing only the first few ligands. Stale and uncommitted parts are excluded. Reading
+does not modify the files. To inspect the original rows, use
+`pyarrow.parquet.read_table(path, partitioning=None)`. Scores without PoseBusters fields remain
+available through `Results.best_scores()`.
+
+A normal `bust` run reports a conflict before skipping existing checks. To replace the affected
+protein's checks, choose the intended configuration and pose selection and request an overwrite.
+
+```bash
+pocketvina bust --results results --protein 1fbl --config dock --select best --overwrite
+```
+
+PocketVina validates new records before replacing the file. A failed validation leaves the old
+file intact. In Python, use `overwrite=True`. A DuckDB connection keeps the checks it validated
+when it opened. Reconnect to see later changes.
+
+### Querying saved checks
 
 You can query the checks with DuckDB. The number of poses with each status:
 

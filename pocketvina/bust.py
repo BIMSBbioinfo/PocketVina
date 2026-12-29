@@ -45,6 +45,7 @@ import pyarrow.parquet as pq
 from . import pdbqt
 from .convert import pose_to_sdf
 from .engine import exit_on_sigterm
+from .io import pb as pb_records
 from .io import tables
 from .io.results import Results
 from .io.writer import atomic_place, resolve_tmp_dir
@@ -57,6 +58,7 @@ DEFAULT_TIMEOUTS = (30, 300)
 MAX_DEFAULT_WORKERS = 16  # each worker holds RDKit, PoseBusters and the protein (~200 MB)
 MAX_CHECKS = 31  # bits of the int32 masks (the sign bit is not used)
 PROTEIN_LOAD_TIMEOUT = 600  # seconds a worker may take to load a protein
+_PROTEIN_LOAD_FAILURES_PER_WORKER = 2  # shared failed-load allowance for each protein/check
 START_METHOD = None  # multiprocessing start method of the workers; None: "fork" on Linux, else "spawn"
 # Parquet schema metadata of a posebusters part
 META_CHECKS = "pocketvina.pb_checks"
@@ -374,6 +376,7 @@ class _Worker:
         self.protein = None  # key of the protein sent to it
         self.loaded = False  # that protein is loaded
         self.task = None     # (task index, attempt) being checked
+        self.pending_pose = None  # held until the worker confirms the protein is loaded
         self.deadline = None
         self.started = None
 
@@ -396,7 +399,7 @@ class _Worker:
 
 
 class _Pool:
-    """Worker processes that check one pose at a time with a per-pose timeout."""
+    """Workers check poses individually and share a limit on failed loads of the same protein."""
 
     def __init__(self, cfg: dict, n_workers: int, timeouts: Sequence[Optional[float]], tmp_dir: str):
         # the workers share the CPUs this process may use
@@ -419,7 +422,13 @@ class _Pool:
         w.kill()
         self.workers.remove(w)
 
-    def _idle(self) -> Optional[_Worker]:
+    def _idle(self, key: int, allow_load: bool) -> Optional[_Worker]:
+        # A healthy loaded worker can drain the queue even after the load allowance is exhausted.
+        for w in self.workers:
+            if w.task is None and w.protein == key and w.loaded:
+                return w
+        if not allow_load:
+            return None
         for w in self.workers:
             if w.task is None:
                 return w
@@ -429,31 +438,41 @@ class _Pool:
             return w
         return None
 
-    def _timeout(self, attempt: int) -> Optional[float]:
-        return self.timeouts[attempt]
+    def _send_pose(self, w: _Worker, payload: tuple) -> bool:
+        index, attempt = w.task
+        if not w.send(("pose", index, payload)):
+            return False
+        w.started = time.monotonic()
+        timeout = self.timeouts[attempt]
+        w.deadline = None if timeout is None else w.started + timeout
+        return True
 
     def _receive(self, w: _Worker, key: int) -> Tuple[Optional[dict], bool]:
-        """Read what worker ``w`` (busy, readable) sent: (result of its pose, False), (None, False) if the pose is
-        still being checked (the protein is loaded now), or (an "error" result, True) if the worker died."""
-        while True:
-            try:
-                msg = w.conn.recv()
-            except (EOFError, OSError):
-                code = w.exit_code()
-                return dict(status="error", error=f"the PoseBusters worker process died (exit code {code})"), True
-            if msg[0] == "protein":
-                if msg[1] != key:
-                    raise RuntimeError(f"PoseBusters worker loaded protein {msg[1]}, expected {key}")
-                now = time.monotonic()
-                timeout = self._timeout(w.task[1])
-                w.loaded, w.started = True, now
-                w.deadline = None if timeout is None else now + timeout
-                if not w.conn.poll(0):
-                    return None, False
-                continue
-            if msg[1] != w.task[0]:
-                raise RuntimeError(f"PoseBusters worker answered for pose {msg[1]}, expected {w.task[0]}")
-            return msg[2], False
+        """Return the pose result and whether the worker must be discarded.
+
+        A successful protein acknowledgement starts the pending pose and has no result yet.
+        """
+        try:
+            msg = w.conn.recv()
+        except (EOFError, OSError):
+            code = w.exit_code()
+            return dict(status="error", error=f"the PoseBusters worker process died (exit code {code})"), True
+        if msg[0] == "protein":
+            if msg[1] != key or w.loaded:
+                raise RuntimeError(f"Unexpected protein acknowledgement for {msg[1]}, expected {key}")
+            if msg[2] is not None:
+                return dict(status="error", error=msg[2]), True
+            w.loaded = True
+            payload, w.pending_pose = w.pending_pose, None
+            if not self._send_pose(w, payload):
+                return dict(status="error", error="PoseBusters worker died before accepting the pose"), True
+            # Drain an immediate pose reply before scheduling another protein load.
+            if w.conn.poll(0):
+                return self._receive(w, key)
+            return None, False
+        if not w.loaded or msg[1] != w.task[0]:
+            raise RuntimeError(f"PoseBusters worker answered for pose {msg[1]}, expected {w.task[0]}")
+        return msg[2], False
 
     def check(self, protein_text: str, payloads: Sequence[Callable[[], tuple]], label: str = "") -> List[dict]:
         """Check the poses (``payloads[i]()`` gives the message payload of pose ``i``) against the protein; returns a
@@ -475,9 +494,22 @@ class _Pool:
         spent = [0.0] * n
         left = n
         send_failures = 0
+        # A small queue cannot use more workers than it has poses.
+        load_limit = _PROTEIN_LOAD_FAILURES_PER_WORKER * min(self.n_workers, n)
+        load_failures = 0
+        load_error = None  # any explicit failure takes precedence over deadline-only exhaustion
+
+        def failed_load(error: Optional[str] = None):
+            nonlocal load_failures, load_error
+            load_failures += 1
+            if error is not None and load_error is None:
+                load_error = error
+
         while left:
             while queue:
-                w = self._idle()
+                # An in-flight load reserves one failure until its acknowledgement arrives.
+                loading = sum(w.task is not None and not w.loaded for w in self.workers)
+                w = self._idle(key, load_failures + loading < load_limit)
                 if w is None:
                     break
                 i, attempt = queue.popleft()
@@ -488,37 +520,50 @@ class _Pool:
                     logger.warning("%s: pose %d: %s", label, i, results[i]["error"])
                     left -= 1
                     continue
-                ok = True
+                w.task = (i, attempt)
                 if w.protein != key:
+                    # Sending a large pose while the worker is loading can block the pipe and
+                    # prevent the parent from enforcing any deadline.
+                    w.protein, w.loaded, w.pending_pose = key, False, payload
                     ok = w.send(("protein", key, protein_text))
-                    w.protein, w.loaded = key, False
-                ok = ok and w.send(("pose", i, payload))
+                    w.started = time.monotonic()
+                    w.deadline = w.started + PROTEIN_LOAD_TIMEOUT
+                else:
+                    ok = self._send_pose(w, payload)
                 if not ok:
+                    if not w.loaded:
+                        failed_load("the PoseBusters worker process died while receiving the protein")
                     self._discard(w)
                     queue.appendleft((i, attempt))
                     send_failures += 1
                     if send_failures > 3 + 2 * self.n_workers:
                         raise RuntimeError("PoseBusters worker processes do not start")
-                    continue
-                now = time.monotonic()
-                w.task, w.started = (i, attempt), now
-                timeout = self._timeout(attempt)
-                if not w.loaded:
-                    w.deadline = now + PROTEIN_LOAD_TIMEOUT
-                else:
-                    w.deadline = None if timeout is None else now + timeout
             busy = [w for w in self.workers if w.task is not None]
             if not busy:
+                if queue and load_failures >= load_limit:
+                    reason = load_error or f"all {load_limit} protein loads exceeded {PROTEIN_LOAD_TIMEOUT:g} s"
+                    message = f"PoseBusters protein load budget exhausted: {reason}"
+                    logger.warning("%s: %s (%d unresolved poses)", label or "PoseBusters", message, len(queue))
+                    for i, _ in queue:
+                        results[i] = dict(status="error" if load_error is not None else "timeout",
+                                          error=message, runtime_s=spent[i])
+                    break
                 continue
             deadlines = [w.deadline for w in busy if w.deadline is not None]
             wait_s = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
             ready = wait_connections([w.conn for w in busy], wait_s)
             for w in [w for w in busy if w.conn in ready]:
-                result, died = self._receive(w, key)
+                result, discard = self._receive(w, key)
                 if result is None:
                     continue
                 i = w.task[0]
-                if died:
+                if discard and not w.loaded:
+                    spent[i] += time.monotonic() - w.started
+                    failed_load(result["error"])
+                    queue.append(w.task)  # loading failures do not spend a per-pose check attempt
+                    self._discard(w)
+                    continue
+                if discard:
                     result["runtime_s"] = spent[i] + time.monotonic() - w.started
                     logger.warning("%s: pose %d: %s", label, i, result["error"])
                     self._discard(w)
@@ -532,17 +577,19 @@ class _Pool:
                     continue
                 i, attempt = w.task
                 spent[i] += now - w.started
-                what = "loading the protein" if not w.loaded else "checking the pose"
                 self._discard(w)
+                if not w.loaded:
+                    failed_load()
+                    queue.append((i, attempt))
+                    continue
                 if attempt + 1 < len(self.timeouts):
-                    logger.info("%s: pose %d: %s took longer than %g s, trying again with %g s", label, i, what,
-                                PROTEIN_LOAD_TIMEOUT if not w.loaded else self.timeouts[attempt],
-                                self.timeouts[attempt + 1])
+                    logger.info("%s: pose %d: checking the pose took longer than %g s, trying again with %g s",
+                                label, i, self.timeouts[attempt], self.timeouts[attempt + 1])
                     queue.append((i, attempt + 1))
                 else:
                     limits = ", ".join(f"{t:g} s" for t in self.timeouts if t is not None)
-                    results[i] = dict(status="timeout", error=f"PoseBusters timed out ({what}; limits {limits})",
-                                      runtime_s=spent[i])
+                    message = f"PoseBusters timed out (checking the pose; limits {limits})"
+                    results[i] = dict(status="timeout", error=message, runtime_s=spent[i])
                     left -= 1
         return results
 
@@ -720,6 +767,7 @@ class _Session:
         if meta.get(META_POSES) not in (None, poses_sha):
             logger.info("%s: docked again since its PoseBusters checks, checking again", pid)
             return True
+        pb_records.validate(dst)
         if (meta.get(META_CONFIG), meta.get(META_SELECT)) != (self.pb_config, self.select_meta):
             logger.warning("%s: keeping the PoseBusters results made with config %s, %s (overwrite=True replaces "
                            "them)", pid, meta.get(META_CONFIG), meta.get(META_SELECT))
@@ -756,12 +804,13 @@ class _Session:
         if poses_sha:  # lets a later call (and Results) tell that the protein was docked again since
             schema = schema.with_metadata({**schema.metadata, META_POSES.encode(): poses_sha.encode()})
         local = os.path.join(self.tmp, f"{pid}.parquet")
-        tables.write_table(rows, schema, local)
+        candidate = pb_records.normalize(rows, schema, pid, self.target(pid))
+        tables.write_table(candidate, schema, local)
         atomic_place(local, self.target(pid))
         dt = time.monotonic() - t0
-        counts = Counter(r["pb_status"] for r in rows)
+        counts = Counter(candidate["pb_status"].to_pylist())
         logger.info("%s: PoseBusters %s on %d poses: %s (%.1f s, %.2f s per checked pose)", pid, self.pb_config,
-                    len(rows), dict(counts), dt, dt / len(todo) if todo else 0.0)
+                    len(candidate), dict(counts), dt, dt / len(todo) if todo else 0.0)
         return True
 
     def _payloads(self, pid: str, poses: List[_Pose]) -> Callable[[int], tuple]:
@@ -832,7 +881,10 @@ def bust_results(results_dir, *, select: str = "best", top_k: int = 1, config="d
     (a failure is a "convert_failed" row).
     ``config``: a PoseBusters config name ("dock", "dock_fast", ...) or dict. ``workers``: worker processes (None:
     ``default_workers()``). ``timeouts``: seconds per pose for each attempt; a pose still running after the last one
-    is a "timeout" row (None: no limit). ``proteins``: protein ids (None: every committed protein).
+    is a "timeout" row (None: no per-pose limit). Protein loading has a separate 600-second deadline per worker
+    and a shared limit of twice the smaller of the worker count and the pose count. Healthy workers continue.
+    If no worker can continue after that limit, unresolved poses get load-specific "timeout" or "error" rows.
+    ``proteins``: protein ids (None: every committed protein).
     A protein that already has a table is skipped unless ``overwrite`` (or it was docked again since). Temp files go
     to ``io.writer.resolve_tmp_dir(tmp_dir)`` and are removed at the end.
 
