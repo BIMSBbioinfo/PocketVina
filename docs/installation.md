@@ -93,26 +93,37 @@ PocketVina and P2Rank. After a runtime restart, it skips the steps that are done
 
 ## Docker
 
-The Linux NVIDIA image holds PocketVina, Java, OpenCL, P2Rank and the web UI. The host needs the
-[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/).
+The Linux x86_64 image includes PocketVina, Java, P2Rank and the web UI. The host supplies the
+NVIDIA driver through the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/).
+The image uses Ubuntu's OpenCL loader. Building it requires no GPU.
 
-Build the image in the folder of the repository:
+Build from the repository root with BuildKit. The default uses the bundled engine.
 
 ```bash
-cd PocketVina
-docker build --network=host -t pocketvina .
+docker build -t pocketvina .
 ```
 
-Check that it runs. This prints the help of `pocketvina`:
+To compile the engine from the checkout instead, use the following command. This uses the same
+verified static Boost build as the Linux wheel. The compiler stays in the build stage.
 
 ```bash
-docker run --gpus all --rm pocketvina pocketvina --help
+docker build --build-arg ENGINE=source -t pocketvina .
 ```
 
-Dock the examples of the checkout. The results are written into the current folder:
+Check the installed CLI, then verify access to the NVIDIA GPU.
 
 ```bash
-docker run --gpus all --rm -v "$PWD:/work" -w /work pocketvina \
+docker run --rm pocketvina pocketvina --help
+docker run --rm --gpus all pocketvina pocketvina setup gpu
+```
+
+The image runs as an unprivileged user (UID 1000). To write results to the current directory
+on Linux, run with your own user and group IDs. The temporary home keeps the cache writable
+even if your UID differs from the image user.
+
+```bash
+docker run --gpus all --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$PWD:/work" -w /work pocketvina \
     pocketvina dock --proteins example/proteins --ligands example/ligands.txt --out results --top-pockets 2
 ```
 

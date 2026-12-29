@@ -2,3 +2,5 @@
 build/
 dist/
 *.whl
+**/__pycache__/
+**/*.pyc

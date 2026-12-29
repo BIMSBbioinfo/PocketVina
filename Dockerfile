@@ -1,81 +1,73 @@
-# PocketVina on NVIDIA GPUs (OpenCL through the NVIDIA container toolkit), with the web UI:
-#   docker build --network=host -t pocketvina .
-#   docker run --gpus all -it -p 7860:7860 pocketvina bash     # then: pocketvina --help, or python3 app/app.py
-FROM nvidia/cuda:12.6.3-devel-ubuntu24.04 AS base
-ENV PYTHONUNBUFFERED=TRUE
-ENV PYTHONDONTWRITEBYTECODE=TRUE
-ENV TZ=UTC
+# Linux x86_64 with NVIDIA Container Toolkit. BuildKit skips the compiler by default.
+# docker build -t pocketvina .
+# docker build --build-arg ENGINE=source -t pocketvina .
+ARG ENGINE=prebuilt
+FROM ubuntu:24.04 AS base
 
-# Ubuntu 24.04 supplies Python 3.12.
-RUN apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        python3.12 \
-        python3-pip \
-        python3-venv \
-        python3-dev \
-        git \
-        wget \
-        build-essential \
-        cmake \
-        libopenblas-dev \
-        ocl-icd-opencl-dev \
-        ocl-icd-libopencl1 \
-        opencl-headers \
-        clinfo && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+FROM base AS engine-builder
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential bzip2 ca-certificates curl ocl-icd-opencl-dev
+WORKDIR /engine
+COPY .github/scripts/build-boost.sh .
+RUN bash build-boost.sh /boost
+COPY pocketvina/Makefile .
+COPY pocketvina/lib/ lib/
+COPY pocketvina/main/ main/
+COPY pocketvina/OpenCL/ OpenCL/
+RUN make STATIC_BOOST=1 BOOST_ROOT=/boost OPENCL_ROOT=/usr && ./PocketVina-GPU --version
 
-ENV PATH="/opt/venv/bin:${PATH}"
-RUN /usr/bin/python3 -m venv /opt/venv && python -m pip install --no-cache-dir --upgrade pip
+FROM scratch AS engine-source
+COPY --from=engine-builder /engine/PocketVina-GPU /PocketVina-GPU
 
-# (Optional diagnostic: list available OpenCL libraries from the CUDA toolkit)
-RUN find /usr/local/cuda -type f -name "libOpenCL.so*"
+FROM scratch AS engine-prebuilt
+COPY pocketvina/PocketVina-GPU /PocketVina-GPU
 
-# Create an OpenCL ICD file that points to the host’s NVIDIA OpenCL ICD.
-RUN mkdir -p /etc/OpenCL/vendors && \
-    echo "/usr/lib/x86_64-linux-gnu/libnvidia-opencl.so.1" > /etc/OpenCL/vendors/nvidia.icd
+FROM engine-${ENGINE} AS selected-engine
 
-# The wheel, built in a stage of its own from only the files it is made of: BuildKit (the default builder) then
-# sends nothing else of the checkout, such as benchmark data or the Boost/P2Rank trees of an older source install
-FROM base AS wheel
-COPY pyproject.toml setup.py MANIFEST.in README.md LICENSE /src/
-COPY pocketvina/*.py /src/pocketvina/
-COPY pocketvina/PocketVina-GPU /src/pocketvina/PocketVina-GPU
-COPY pocketvina/io/ /src/pocketvina/io/
-COPY pocketvina/OpenCL/ /src/pocketvina/OpenCL/
-COPY LICENSES/*_LICENSE /src/LICENSES/
-COPY pocketvina/viewer/*.js pocketvina/viewer/*.css pocketvina/viewer/README.md /src/pocketvina/viewer/
-COPY pocketvina/viewer/molstar-pv-5.13.1/ /src/pocketvina/viewer/molstar-pv-5.13.1/
-RUN python3 -m pip wheel --no-cache-dir --no-deps --wheel-dir /wheels /src
+FROM base AS python
+ENV PATH="/opt/venv/bin:${PATH}" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        ca-certificates python3-venv && \
+    rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/venv
 
-FROM base
-COPY --from=wheel /wheels /wheels
-RUN python -m pip install --no-cache-dir "$(ls /wheels/pocketvina-*.whl)[app,bust,viz]" \
+FROM python AS wheel
+WORKDIR /src
+COPY pyproject.toml setup.py MANIFEST.in README.md LICENSE ./
+COPY pocketvina/*.py pocketvina/
+COPY --from=selected-engine /PocketVina-GPU pocketvina/PocketVina-GPU
+COPY pocketvina/io/ pocketvina/io/
+COPY pocketvina/OpenCL/ pocketvina/OpenCL/
+COPY LICENSES/*_LICENSE LICENSES/
+COPY pocketvina/viewer/*.js pocketvina/viewer/*.css pocketvina/viewer/README.md pocketvina/viewer/
+COPY pocketvina/viewer/molstar-pv-5.13.1/ pocketvina/viewer/molstar-pv-5.13.1/
+RUN python -m pip wheel --no-deps --wheel-dir /wheels .
+
+FROM python AS runtime
+# The toolkit provides the host driver and nvidia-smi. Use Ubuntu's OpenCL loader.
+ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        clinfo ocl-icd-libopencl1 libxrender1 libxext6 libfontconfig1 libglib2.0-0 libgomp1 && \
+    rm -rf /var/lib/apt/lists/* && mkdir -p /etc/OpenCL/vendors && \
+    echo libnvidia-opencl.so.1 > /etc/OpenCL/vendors/nvidia.icd
+RUN --mount=from=wheel,source=/wheels,target=/wheels \
+    python -m pip install --no-cache-dir "$(ls /wheels/pocketvina-*.whl)[app]" \
         fastapi uvicorn python-multipart boto3 loguru && \
-    rm -rf /wheels && \
     python -m pip check && pocketvina --version && \
     python -c "from pocketvina import workspace; workspace._assets('inline')"
 
-# The wheel installs Java 21. Put P2Rank where every user of the container finds it (P2Rank writes nothing into its folder)
-RUN pocketvina setup p2rank --dir /opt/pocketvina
+# Retry transient GitHub release download failures. The CLI verifies the archive on each attempt.
+RUN for delay in 0 5 15; do \
+        sleep "$delay" && pocketvina setup p2rank --dir /opt/pocketvina && exit 0; \
+    done; exit 1
 ENV P2RANK_HOME=/opt/pocketvina/p2rank-2.5.1
 
 WORKDIR /app
-# the web UI (python3 app/app.py), the FastAPI service (cd fastapi && python3 main.py) and the example inputs.
-# fastapi/ is not in git (.gitignore), so a clone has none: the pattern copies it only if the checkout has one
-# (BuildKit, the default builder, allows a pattern that matches nothing)
 COPY app/ app/
+# A source checkout may include the optional, untracked FastAPI service.
 COPY fastap[i] fastapi/
 COPY example/ example/
 COPY README.md LICENSE ./
-
-# Set environment variables
-ENV LD_LIBRARY_PATH="/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH}" \
-    PATH="/usr/local/cuda/bin:${PATH}" \
-    CUDA_HOME="/usr/local/cuda" \
-    OPENCL_ROOT="/usr/local/cuda" \
-    OPENCL_VENDOR_PATH="/etc/OpenCL/vendors" \
-    NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics,display
-
+# Ubuntu 24.04 includes an unprivileged user with a writable home for kernel caches.
+RUN chown ubuntu:ubuntu /app
+USER ubuntu
 CMD ["python3"]

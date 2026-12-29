@@ -10,6 +10,9 @@
   (experimental, untested on hardware). Set `POCKETVINA_GPU_VENDOR` to select a vendor explicitly.
 - `pocketvina setup gpu` checks the OpenCL platform, device and command queue. Ubuntu and macOS CI install the
   native wheels in fresh environments.
+- Docker builds accept `--build-arg ENGINE=source` to compile the engine with static Boost.
+  The default image still uses the prebuilt engine. Both images run as a non-root user and use
+  Ubuntu's OpenCL loader without the CUDA development tools.
 
 ### Changed
 
