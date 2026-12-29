@@ -67,6 +67,14 @@ For local runs with the same direct dependencies, add `-c .github/constraints.tx
 pip install command above. Update the constraints when refreshing dependencies and check
 the Conda solve separately. The weekly CI run resolves current releases without that file.
 
+## Native wheel checks
+
+The Linux and macOS workflows use uv-managed Python 3.12 to build each platform wheel once.
+They install that wheel with pip in fresh environments for Python 3.12, 3.13 and 3.14.
+With one matching wheel in `dist/`, run `bash .github/scripts/check-wheel.sh` to test it
+with your current Python. Pass versions such as `3.13 3.14` to test additional interpreters
+with uv. The default check and normal PocketVina installations only need pip.
+
 ## Lint
 
 CI checks the code with ruff 0.17.8, the version the `dev` extra installs (newer versions add rules):
