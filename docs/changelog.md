@@ -4,12 +4,18 @@
 
 ### Added
 
-- `pip install pocketvina` includes Java 21 on Python 3.10+ for Linux x86_64 and Apple silicon.
+- `pip install pocketvina` includes Java 21 for Linux x86_64 and Apple silicon.
   An explicit `JAVA_HOME` takes precedence. The `mac`, `nvidia` and `amd` extras are optional aliases.
 - Apple silicon wheels target macOS 14 and later. The Linux engine selects NVIDIA first, then AMD
   (experimental, untested on hardware). Set `POCKETVINA_GPU_VENDOR` to select a vendor explicitly.
 - `pocketvina setup gpu` checks the OpenCL platform, device and command queue. Ubuntu and macOS CI install the
   native wheels in fresh environments.
+
+### Changed
+
+- PocketVina requires pandas 3.1.2 or later and PyArrow 23 or later. Result tables keep
+  missing text as `None` and preserve the existing Parquet format.
+- PocketVina requires Python 3.12 or later.
 
 ## 0.4.9
 

@@ -61,7 +61,7 @@ def job(tmp_path, real_run):
     """A ligand dir with two docking fixture ligands (as ``L000000{0,1}.pdbqt``) and a copy of the receptor."""
     lig_dir = tmp_path / "ligands"
     lig_dir.mkdir()
-    for stem, name in zip(STEMS, real_run.docked):
+    for stem, name in zip(STEMS, real_run.docked, strict=False):
         shutil.copy(real_run.ligand_pdbqt(name), lig_dir / f"{stem}.pdbqt")
     receptor = tmp_path / f"{real_run.protein_id}.pdbqt"
     shutil.copy(real_run.receptor, receptor)

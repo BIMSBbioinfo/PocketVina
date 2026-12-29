@@ -402,7 +402,7 @@ class _Ligands:
         self.n = table.num_rows
         self.ids = table.column("ligand_id").to_pylist()
         docked = table.column("smiles_docked").to_pylist()
-        self.smiles = [d or s for d, s in zip(docked, table.column("smiles_input").to_pylist())]
+        self.smiles = [d or s for d, s in zip(docked, table.column("smiles_input").to_pylist(), strict=False)]
         status = table.column("status").to_pylist()
         errors = table.column("error").to_pylist()
         self.ok = [i for i, s in enumerate(status) if s == "ok"]
@@ -428,7 +428,7 @@ def _ligand_records(lig: _Ligands, idx: Sequence[int]) -> List[LigandRecord]:
     """``LigandRecord``s with the engine input PDBQT of the prepared ligands ``idx`` (for ``write_ligand_dir``)."""
     texts = lig.table.column("pdbqt").take(pa.array(idx, type=pa.int64())).to_pylist()
     return [LigandRecord(ligand_idx=i, ligand_id=lig.ids[i], smiles_input="", pdbqt=text)
-            for i, text in zip(idx, texts)]
+            for i, text in zip(idx, texts, strict=False)]
 
 
 # --- engine calls --------------------------------------------------------------------------------------------------

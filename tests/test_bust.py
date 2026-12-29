@@ -25,6 +25,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from rdkit import Chem
@@ -262,17 +263,17 @@ def test_rows_equal_path_based_posebusters(request, tmp_path, dataset, select, t
         assert len(checked) == n_checked
         expected = path_based(r, pid, list(checked.itertuples()), tmp_path)
         assert list(expected.columns) == NAMES
-        for row, (_, want) in zip(checked.itertuples(), expected.iterrows()):
+        for row, (_, want) in zip(checked.itertuples(), expected.iterrows(), strict=False):
             values = [bust._flag(want[n]) for n in NAMES]
             assert mask_values(row.pb_mask, row.pb_na_mask) == values, (row.ligand_id, row.pocket, row.mode)
-            failed = [n for n, v in zip(NAMES, values) if v is False]
+            failed = [n for n, v in zip(NAMES, values, strict=False) if v is False]
             assert row.pb_valid == (not failed) and row.pb_status == ("invalid" if failed else "valid")
             assert row.failed_checks == (",".join(failed) or None)
             assert row.n_heavy_docked == Chem.MolFromMolBlock(pose_sdf(r, pid, row)).GetNumHeavyAtoms()
             assert row.runtime_s > 0 and row.error is None
         if dataset == "imported":
             assert set(checked.pb_status) == {"valid"}
-            assert sorted(zip(checked.ligand_id, checked.pocket, checked["mode"])) == [
+            assert sorted(zip(checked.ligand_id, checked.pocket, checked["mode"], strict=False)) == [
                 ("molecule2", 2, 1), ("molecule2", 2, 2), ("molecule5", 1, 1), ("molecule5", 2, 1)]
             no_pose = df[df.pb_status == "no_pose"]
             assert no_pose[["ligand_id", "pocket", "mode"]].values.tolist() == [["molecule10", -1, -1]]
@@ -289,11 +290,11 @@ def test_per_pocket_selection(imported, tmp_path):
     with Results(path) as r:
         df = r.posebusters(PID)
         modes = r.modes(PID)
-    got = list(zip(df.ligand_id, df.pocket, df["mode"], df.pb_status))
+    got = list(zip(df.ligand_id, df.pocket, df["mode"], df.pb_status, strict=False))
     best = modes.sort_values(["affinity", "mode"]).groupby(["ligand_idx", "pocket"]).head(1)
     assert sorted(got) == sorted(
         [("molecule2" if i == 0 else "molecule5", k, m, "valid") for i, k, m in zip(best.ligand_idx, best.pocket,
-                                                                                     best["mode"])]
+                                                                                     best["mode"], strict=False)]
         + [("molecule10", 1, -1, "no_pose"), ("molecule10", 2, -1, "no_pose")])
 
 
@@ -642,7 +643,12 @@ def test_results_accessors(imported, busted, tmp_path):
 
     with Results(busted) as r:
         pairs = r.pairs()
-        stored = pd.read_parquet(Path(busted) / "tables" / "pairs" / f"{PID}.parquet")
+        raw = pq.read_table(Path(busted) / "tables" / "pairs" / f"{PID}.parquet")
+        stored = raw.to_pandas()
+        # Derive expected text and nulls directly from Parquet, independent of pandas string inference.
+        for field in raw.schema:
+            if pa.types.is_string(field.type):
+                stored[field.name] = pd.Series(raw[field.name].to_pylist(), dtype=object)
         assert list(pairs.columns) == tables.PAIRS.names + ["pb_valid", "ligand_efficiency"]
         assert pairs.drop(columns=["pb_status", "pb_valid", "ligand_efficiency"]).equals(stored.drop(
             columns=["pb_status"]))
@@ -704,7 +710,9 @@ def test_run_atlas_posebusters_option(tmp_path, example_dir, fake_engine_env, st
     with Results(out) as r:
         pb = r.posebusters()
         assert len(pb) == 4 and set(pb.pb_status) <= {"valid", "invalid"}
-        assert set(zip(pb.protein_id, pb.ligand_id)) == {(p, lig) for p in (FAKE_PID, PID) for lig in ligands}
+        assert set(zip(pb.protein_id, pb.ligand_id, strict=False)) == {
+            (p, lig) for p in (FAKE_PID, PID) for lig in ligands
+        }
         assert r.pairs().pb_valid.notna().all()
     assert len(fake_engine_env.calls()) == 2  # 1fbl was docked once
 

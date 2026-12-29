@@ -13,6 +13,7 @@ on:
       - "notebooks/**"
       - "README.md"
       - "pyproject.toml"
+      - ".github/constraints.txt"
       - ".github/workflows/docs.yml"
   pull_request:
     paths:
@@ -22,6 +23,7 @@ on:
       - "notebooks/**"
       - "README.md"
       - "pyproject.toml"
+      - ".github/constraints.txt"
       - ".github/workflows/docs.yml"
   workflow_dispatch:
 
@@ -43,9 +45,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: docs/requirements.txt
+          cache-dependency-path: |
+            docs/requirements.txt
+            .github/constraints.txt
       - name: Install
-        run: python -m pip install -r docs/requirements.txt
+        run: python -m pip install -c .github/constraints.txt -r docs/requirements.txt
       - name: Build
         run: sphinx-build -W -b html docs "$RUNNER_TEMP/html"
       - uses: actions/upload-pages-artifact@v5

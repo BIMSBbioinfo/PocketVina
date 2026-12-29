@@ -279,7 +279,7 @@ def test_duckdb_pairs_view(res):
     n_heavy = res.ligands().set_index("ligand_idx").n_heavy
     docked = got[got.vina.notna()]
     assert docked.ligand_efficiency.tolist() == [-short_floats([v])[0] / n_heavy[i]
-                                                 for i, v in zip(docked.ligand_idx, docked.vina)]
+                                                 for i, v in zip(docked.ligand_idx, docked.vina, strict=False)]
     assert con.execute("SELECT ligand_id, round(ligand_efficiency, 4) FROM pairs WHERE vina < -6 "
                        "ORDER BY ligand_efficiency DESC").fetchall() == [("molecule2", round(6.3 / n_heavy[0], 4))]
 
@@ -293,7 +293,9 @@ def test_best_scores(two_proteins, tmp_path):
     assert list(df.columns) == ["protein_id", "ligand_id", "vina", "best_pocket", "best_mode", "ligand_efficiency"]
     pd.testing.assert_frame_equal(df, viz.table(two_proteins, top=None).drop(columns="smiles_docked"))
     assert len(df) == 4 and df["vina"].is_monotonic_increasing  # molecule10 has no pose
-    assert set(zip(df.protein_id, df.ligand_id)) == {(p, m) for p in (PID, PID2) for m in ("molecule2", "molecule5")}
+    assert set(zip(df.protein_id, df.ligand_id, strict=False)) == {
+        (p, m) for p in (PID, PID2) for m in ("molecule2", "molecule5")
+    }
     assert df["vina"].tolist() == pytest.approx([-6.3, -6.3, -5.2, -5.2])
     pd.testing.assert_frame_equal(two_proteins.best_scores(top=3), df.head(3))
     pd.testing.assert_frame_equal(two_proteins.best_scores(protein=[PID2, PID]), df)

@@ -15,8 +15,12 @@ GPU when it runs. For an unreleased build, [install the local wheel](#test-a-bui
 | macOS 14 or later, arm64 | Apple silicon | Local source build tested on a MacBook M3 |
 | Linux x86_64 | AMD | Experimental, untested on hardware |
 
-On these systems, Python 3.10 or later gets Java 21 through [jdk4py](https://pypi.org/project/jdk4py/).
-On Python 3.9, provide Java 17 to 25 for P2Rank. PocketVina downloads P2Rank to the user cache on first use.
+Use Python 3.12–3.14. Pip installs pandas 3.1.2 or later, PyArrow 23 or later and
+Open Babel via `openbabel-wheel`. Avoid installing the separate `openbabel` distribution
+in the same environment because both packages provide the same Python module.
+
+On these systems, pip installs Java 21 through [jdk4py](https://pypi.org/project/jdk4py/).
+PocketVina downloads P2Rank to the user cache on first use.
 
 The optional spellings `pip install "pocketvina[mac]"`, `pip install "pocketvina[nvidia]"` and
 `pip install "pocketvina[amd]"` all install the same package on a given system. Leave the brackets out for
@@ -26,7 +30,8 @@ normal use. Use the [runtime setting](#select-a-gpu-vendor) to choose a GPU vend
 
 ### Linux with NVIDIA or AMD
 
-Use Ubuntu 22.04, Debian 12, RHEL 9 or a newer x86_64 system with the GPU vendor's OpenCL driver and
+Use Ubuntu 22.04, Debian 12, RHEL 9 or a newer x86_64 system with the GPU vendor's OpenCL driver.
+The Linux release wheel includes the OpenCL loader. For a source checkout, install
 `libOpenCL.so.1` (Debian and Ubuntu package `ocl-icd-libopencl1`). The CUDA toolkit is optional.
 
 On NVIDIA, `nvidia-smi` shows the GPUs and driver. On either platform, `clinfo -l` should list a GPU under
@@ -137,7 +142,7 @@ conda activate pocketvina
 ```
 
 - The engine is built with conda-forge's libraries, so it also runs on older systems.
-- The conda packages need Python 3.10 or later.
+- The conda packages need Python 3.12 or later and use conda-forge’s Open Babel.
 - Do not run `pip install .` in this environment. It would replace the conda packages.
 - Start Python outside the `PocketVina` folder. Inside it, `import pocketvina` loads the checkout, not the package.
 - pixi skips a setup step of `ocl-icd-system`. There, set `OCL_ICD_VENDORS=/etc/OpenCL/vendors`.
@@ -178,7 +183,7 @@ For the exact Boost version and deployment target used in release wheels, see th
 Here is a build with the compiler, Boost and OpenCL from conda-forge.
 
 ```bash
-conda create -n pocketvina-src -c conda-forge python=3.11 cxx-compiler make libboost-devel \
+conda create -n pocketvina-src -c conda-forge python=3.12 cxx-compiler make libboost-devel \
     ocl-icd ocl-icd-system opencl-headers "openjdk>=17,<26"
 conda activate pocketvina-src
 make -C pocketvina BOOST_ROOT="$CONDA_PREFIX" OPENCL_ROOT="$CONDA_PREFIX"

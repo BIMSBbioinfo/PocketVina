@@ -232,6 +232,29 @@ def _files(p: str) -> list:
     return []
 
 
+def _normalize_strings(frame: pd.DataFrame) -> pd.DataFrame:
+    """Keep the original str/None contract on a freshly read DataFrame."""
+    for i, dtype in enumerate(frame.dtypes):
+        if isinstance(dtype, pd.StringDtype):
+            # pandas 3 infers strings with NaN, even when assigning an object array.
+            values = frame.iloc[:, i].to_numpy(dtype=object, na_value=None)
+            frame.isetitem(i, pd.Series(values, index=frame.index, dtype=object, copy=False))
+    return frame
+
+
+def _parts_to_frame(parts: list[pa.Table]) -> pd.DataFrame:
+    if len(parts) == 1:
+        table = parts[0]
+    else:
+        table = pa.concat_tables(parts, promote_options="permissive")
+    return _normalize_strings(table.to_pandas())
+
+
+def _empty_frame(schema: pa.Schema, columns) -> pd.DataFrame:
+    empty = schema.empty_table()
+    return _parts_to_frame([empty.select(columns) if columns is not None else empty])
+
+
 def read_table(path_or_glob, columns=None, schema: pa.Schema = None) -> pd.DataFrame:
     """One DataFrame from a Parquet file, a glob (``tables/modes/*.parquet``) or a folder of ``*.parquet`` files,
     concatenated in file-name order. ``columns`` selects columns. If there is no such file, returns an empty
@@ -242,14 +265,7 @@ def read_table(path_or_glob, columns=None, schema: pa.Schema = None) -> pd.DataF
     if not files:
         if schema is None:
             raise FileNotFoundError(f"no Parquet file at {path}")
-        empty = schema.empty_table()
-        return (empty.select(columns) if columns is not None else empty).to_pandas()
+        return _empty_frame(schema, columns)
     # absolute: see write_table; partitioning=None: older pyarrow (21) adds a column per key=value folder of the path
     parts = [pq.read_table(os.path.abspath(f), columns=columns, partitioning=None) for f in files]
-    if len(parts) == 1:
-        return parts[0].to_pandas()
-    try:
-        table = pa.concat_tables(parts, promote_options="permissive")
-    except TypeError:  # pyarrow < 14
-        table = pa.concat_tables(parts, promote=True)
-    return table.to_pandas()
+    return _parts_to_frame(parts)
