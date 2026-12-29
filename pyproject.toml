@@ -8,7 +8,7 @@ name = "pocketvina"
 dynamic = ["version"]  # pocketvina.__version__
 description = "GPU-accelerated protein-ligand docking with automated pocket detection, exploring through multi-pocket conditioning."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.12"
 # PocketVina is MIT (LICENSE). The engine (pocketvina/main, lib, OpenCL and the prebuilt PocketVina-GPU) is based on
 # AutoDock Vina and QuickVina2-GPU 2.1 (Apache-2.0, LICENSES/VINA_GPU_LICENSE) and includes nlohmann/json
 # (pocketvina/lib/json.hpp, MIT, LICENSES/NLOHMANN_JSON_LICENSE); the prebuilt binary has Boost compiled in (BSL-1.0,
@@ -21,45 +21,46 @@ authors = [{ name = "Ahmet Sarigun", email = "Ahmet.Sariguen@mdc-berlin.de" }]
 keywords = ["docking", "virtual screening", "GPU", "OpenCL", "P2Rank", "AutoDock Vina"]
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS :: MacOS X",
     "Environment :: GPU",
     "Intended Audience :: Science/Research",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Topic :: Scientific/Engineering :: Chemistry",
 ]
-# pip only copies files: the engine is a prebuilt binary in the package (rebuild it with `make -C pocketvina`), P2Rank
-# is downloaded at first use (`pocketvina setup p2rank`), Java 17 to 25 comes from the system or conda (openjdk).
-# OpenBabel: the openbabel-wheel package on PyPI; conda environments use conda-forge's openbabel instead (it provides
-# the same `openbabel` module), e.g. `conda install -c conda-forge openbabel` + `pip install --no-deps .`
-# pandas < 3: pandas 3 reads missing strings from Parquet as NaN instead of None (tested with pandas 2.x)
-# PoseBusters and the viewers are installed too (pocketvina.bust, pocketvina.viz); molviewspec (the Mol* viewer)
-# needs Python 3.10, on 3.9 the views use py3Dmol
+# Conda uses conda-forge’s openbabel for the same Python module.
 dependencies = [
     "numpy",
-    "pandas<3",
+    "pandas>=3.1.2",
     "rdkit",
     "openbabel-wheel",
-    "pyarrow",
+    "pyarrow>=23",
     "duckdb",
     "click",
     "tqdm",
-    "tomli; python_version < '3.11'",
     "posebusters",
     "py3Dmol",
-    "molviewspec; python_version >= '3.10'",
+    "molviewspec",
+    "jdk4py>=21,<22; python_version >= '3.10' and ((sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'darwin' and platform_machine == 'arm64'))",
 ]
 
 [project.optional-dependencies]
+# Equivalent installation spellings. Wheel tags select the OS/CPU and OpenCL selects the GPU at runtime.
+nvidia = []
+amd = []
+mac = []
 # empty since 0.2: PoseBusters and the viewers are dependencies; kept so that `pip install ".[bust,viz]"` still works
 bust = []
 viz = []
-# Meeko's PyPI package declares no dependencies but cannot be imported without scipy and gemmi; Meeko 0.8 needs
-# Python 3.10 (`match` statements) without saying so, 0.7 is the last one that imports on Python 3.9
-meeko = ["meeko; python_version >= '3.10'", "meeko<0.8; python_version < '3.10'", "scipy", "gemmi"]
+# Meeko also imports scipy and gemmi.
+meeko = ["meeko", "scipy", "gemmi"]
 app = ["flask"]
 # ruff pinned as in .github/workflows/ci.yml: newer releases add rules
-dev = ["pytest", "ruff==0.17.3", "nbclient", "nbformat", "ipykernel"]
-docs = ["sphinx", "myst-parser", "furo", "sphinx-click"]
+dev = ["pytest>=9", "ruff==0.17.8", "nbclient>=0.11", "nbformat>=5.11", "ipykernel>=7", "setuptools>=77"]
+docs = ["sphinx>=9.1.1", "myst-parser>=5.2", "furo>=2025.12.19", "sphinx-click>=6.3"]
 
 [project.scripts]
 pocketvina = "pocketvina.cli:main"
@@ -86,7 +87,7 @@ pocketvina = ["PocketVina-GPU", "OpenCL/inc/*", "OpenCL/src/kernels/*", "viewer/
 version = { attr = "pocketvina.__version__" }
 
 [tool.pytest.ini_options]
-minversion = "7.0"
+minversion = "9.0"
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra"
@@ -98,16 +99,16 @@ markers = [
 norecursedirs = [
     ".*", "*.egg", "*.egg-info", "build", "dist", "venv", "node_modules", "__pycache__",
     "data", "test", "scripts_test", "benchmark", "fastapi", "app", "example",
-    "boost_1_77_0", "p2rank_2.5", "OpenCL",
+    "boost_1_*", "p2rank_2.5", "OpenCL",
 ]
 
 [tool.ruff]
 line-length = 120
-target-version = "py39"
+target-version = "py312"
 src = [".", "tests"]
 extend-exclude = [
     "app", "benchmark", "doc", "example", "fastapi", "scripts_test", "test",
-    "pocketvina/boost_1_77_0", "pocketvina/p2rank_2.5", "pocketvina/OpenCL",
+    "pocketvina/boost_1_*", "pocketvina/p2rank_2.5", "pocketvina/OpenCL",
 ]
 
 [tool.ruff.lint]

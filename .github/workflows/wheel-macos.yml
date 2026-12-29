@@ -1,0 +1,74 @@
+name: macOS wheel
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main, dev]
+    paths:
+      - "pocketvina/**"
+      - "pyproject.toml"
+      - "setup.py"
+      - "MANIFEST.in"
+      - "tests/fake_engine.py"
+      - ".github/scripts/**"
+      - ".github/actions/setup-wheel/**"
+      - ".github/constraints.txt"
+      - ".github/workflows/wheel-*.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: Apple Silicon wheel
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-wheel
+      - name: Build static Boost for arm64
+        working-directory: ${{ runner.temp }}
+        run: |
+          test "$(uname -m)" = arm64
+          curl --fail --location --retry 3 -o boost.tar.bz2 https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.bz2
+          echo "1bed88e40401b2cb7a1f76d4bab499e352fa4d0c5f31c0dbae64e24d34d7513b  boost.tar.bz2" | shasum -a 256 -c -
+          tar -xjf boost.tar.bz2
+          cd boost_1_86_0
+          ./bootstrap.sh --with-libraries=filesystem,program_options,thread
+          ./b2 -j3 --layout=system --stagedir="$PWD" link=static threading=multi cxxstd=17 variant=release stage
+      - name: Build the native engine and verify linkage
+        run: |
+          make -C pocketvina clean
+          make -C pocketvina BOOST_ROOT="$RUNNER_TEMP/boost_1_86_0" STATIC_BOOST=1 CXX=clang++
+          engine=pocketvina/PocketVina-GPU
+          lipo "$engine" -verify_arch arm64
+          otool -L "$engine" | tee "$RUNNER_TEMP/linkage"
+          grep -q 'OpenCL.framework' "$RUNNER_TEMP/linkage"
+          if grep -E 'libboost|/opt/homebrew|/usr/local|@rpath' "$RUNNER_TEMP/linkage"; then exit 1; fi
+          "$engine" --version
+      - name: Build and verify the macOS wheel
+        env:
+          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          python -m build --no-isolation --wheel --outdir dist .
+          python -m twine check --strict dist/*
+          version="*"
+          if [ "$REF_TYPE" = tag ]; then version=${TAG#v}; fi
+          compgen -G "dist/pocketvina-$version-py3-none-macosx_14_0_arm64.whl"
+      - name: Install and test the default wheel
+        run: bash .github/scripts/check-wheel.sh
+      - name: Test the same wheel on newer Python versions
+        run: bash .github/scripts/check-wheel.sh 3.13.18 3.14.10
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: python-dist-macos
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 90

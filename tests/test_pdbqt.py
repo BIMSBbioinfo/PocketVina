@@ -144,7 +144,7 @@ def test_fixture_outputs(outputs, real_run):
         assert [r.mode for r in recs] == list(range(1, real_run.n_modes + 1))
         assert recs[0].raw_offset == 0
         assert sum(r.raw_length for r in recs) == len(raw)
-        for a, b in zip(recs, recs[1:]):
+        for a, b in zip(recs, recs[1:], strict=False):
             assert a.raw_offset + a.raw_length == b.raw_offset
         m = re.match(r".*-pocket(\d+)-(.+)_cleaned_out\.pdbqt$", name)
         assert sorted((r.mode, r.affinity, r.rmsd_lb, r.rmsd_ub) for r in recs) == sorted(expected[m.groups()])

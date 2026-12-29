@@ -197,6 +197,23 @@ def fake_smi(tmp_path, monkeypatch):
     engine._gpu_identity.cache_clear()
 
 
+def test_opencl_vendor_isolates_scheduling_and_kernel_cache(monkeypatch, fake_smi):
+    monkeypatch.delenv("POCKETVINA_GPU_VENDOR", raising=False)
+    default = engine.kernel_cache_key()
+    monkeypatch.setenv("POCKETVINA_GPU_VENDOR", "auto")
+    assert engine.kernel_cache_key() == default
+    keys = {default}
+    for vendor in ("amd", "apple"):
+        monkeypatch.setenv("POCKETVINA_GPU_VENDOR", vendor)
+        assert not gpu.use_nvidia_smi()
+        assert gpu.list_gpus() == []
+        assert engine.engine_env()["POCKETVINA_GPU_VENDOR"] == vendor
+        keys.add(engine.kernel_cache_key())
+    assert len(keys) == 3
+    monkeypatch.setenv("POCKETVINA_GPU_VENDOR", "nvidia")
+    assert gpu.use_nvidia_smi()
+
+
 def test_list_gpus_runs_nvidia_smi(fake_smi, monkeypatch, tmp_path):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
@@ -579,7 +596,7 @@ def test_kernel_build_skips_a_first_ligand_the_engine_rejects(tmp_path, example_
     builds = tmp_path / "builds.log"
     body = ("opts = dict(line.split(' = ', 1) for line in config.splitlines())\n"
             "rc = subprocess.call([" + repr(str(fake_engine_env)) + "] + argv)\n"
-            "kernels = [os.path.join(opts['opencl_binary_path'], n) for n in ('Kernel1_Opt.bin', 'Kernel2_Opt.bin')]\n"
+            f"kernels = [os.path.join(opts['opencl_binary_path'], n) for n in {engine.KERNEL_FILES!r}]\n"
             "if os.listdir(opts['output_directory']) and not all(os.path.isfile(k) for k in kernels):\n"
             "    os.makedirs(opts['opencl_binary_path'], exist_ok=True)\n"
             "    for k in kernels:\n"
@@ -655,7 +672,7 @@ def test_out_of_memory_on_a_gpu_of_its_own_moves_its_calls_to_the_other_gpus(tmp
 
 
 # what the real engine prints when OpenCL cannot use its GPU: no platform (CUDA_VISIBLE_DEVICES names no GPU it can
-# see), or no context (wrapcl.cpp SetupContext prints the code, then fails on the NULL context)
+# see), or no context (OpenCLSession reports the OpenCL error)
 DEVICE_LINES = {"no_platform": "Err-1001:CL_PLATFORM_NOT_FOUND_KHR",
                 "no_context": "Fail to create context! Err(-5)\\n\\nErr-34:CL_INVALID_CONTEXT"}
 
@@ -703,7 +720,7 @@ def test_kernel_build_moves_on_from_a_gpu_the_engine_cannot_use(tmp_path, exampl
             "    sys.exit(255)\n"
             "opts = dict(line.split(' = ', 1) for line in config.splitlines())\n"
             "rc = subprocess.call([" + repr(str(fake_engine_env)) + "] + argv)\n"
-            "kernels = [os.path.join(opts['opencl_binary_path'], n) for n in ('Kernel1_Opt.bin', 'Kernel2_Opt.bin')]\n"
+            f"kernels = [os.path.join(opts['opencl_binary_path'], n) for n in {engine.KERNEL_FILES!r}]\n"
             "if os.listdir(opts['output_directory']) and not all(os.path.isfile(k) for k in kernels):\n"
             "    os.makedirs(opts['opencl_binary_path'], exist_ok=True)\n"
             "    for k in kernels:\n"

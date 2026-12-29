@@ -17,7 +17,7 @@ void get_heavy_atom_movable_coords(output_type_cl* tmp, const m_cl* m, ligand_at
 
 
 //Generate a random number according to step
-float generate_n(__constant float* pi_map, const int step) {
+float generate_n(PV_READ_ONLY float* pi_map, const int step) {
 	return fabs(pi_map[step]) / M_PI;
 }
 
@@ -28,13 +28,19 @@ bool metropolis_accept(float old_f, float new_f, float temperature, float n) {
 	return n < acceptance_probability;
 }
 
+static inline int search_map_index(size_t index, int depth, int step) {
+	return ((ulong)index * (ulong)depth + (ulong)step) % MAX_NUM_OF_RANDOM_MAP;
+}
+
+// Version the entry point with the host launch contract. An older host would
+// silently drop searches past its fixed 512 x 32 grid.
 __kernel
-void kernel2(
+void kernel2_single(
 				const		__global		output_type_cl*			ric,
 							__global		m_cl*					mg,
-							__constant		pre_cl*					pre,
-							__constant		grids_cl*				grids,
-							__constant		random_maps*			random_maps,
+							PV_READ_ONLY		pre_cl*					pre,
+							PV_READ_ONLY		grids_cl*				grids,
+							PV_READ_ONLY		random_maps*			random_maps,
 							__global		ligand_atom_coords_cl*	coords,
 							__global		output_type_cl*			results,
 				const		__global		mis_cl*					mis,
@@ -43,23 +49,17 @@ void kernel2(
 				const						int						max_bfgs_steps,
 				const 						int						rilc_bfgs_enable
 ) {
-	int gx = get_global_id(0);
-	int gy = get_global_id(1);
-	int gs = get_global_size(0);
-	int gl = get_global_linear_id();
+	const size_t gll = get_global_id(1) * get_global_size(0) + get_global_id(0);
+	if (gll >= (size_t)mis->thread) return; // padding, before any per-search access
 
-	float best_e = INFINITY;
-	output_type_cl best_out;
-	ligand_atom_coords_cl best_coords;
+	output_type_cl best_out = {0};
+	best_out.e = INFINITY; // host rejects a search with no valid minimum
+	ligand_atom_coords_cl best_coords = {0};
 
-	__private visited_cl visited;
-	visited_init(&visited);
-
-	for (int gll = gl;
-			 gll < mis->thread;
-			 gll += mis->total_wi
-		)
 	{
+		float best_e = INFINITY;
+		__private visited_cl visited;
+		visited_init(&visited);
 		m_cl m = *mg;
 
 		output_type_cl tmp = ric[gll];
@@ -71,7 +71,7 @@ void kernel2(
 		for (int step = 0; step < search_depth; step++) {
 			candidate = tmp;
 
-			int map_index = (step + gll * search_depth) % MAX_NUM_OF_RANDOM_MAP;
+			const int map_index = search_map_index(gll, search_depth, step);
 			mutate_conf_cl(	map_index,
 							&candidate,
 							random_maps->int_map,
@@ -157,9 +157,7 @@ void kernel2(
 				}
 			}
 		}
-
-		// write the best conformation back to CPU
-		results[gll] = best_out;
-		coords[gll] = best_coords;
 	}
+	results[gll] = best_out;
+	coords[gll] = best_coords;
 }

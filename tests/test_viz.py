@@ -127,7 +127,7 @@ def same_pdbqt_atoms(pdb_lines: list, model: str) -> bool:
     src = atom_lines(model)
     return len(pdb_lines) == len(src) and all(
         a.startswith("HETATM") and a[6:54] == b[6:54] and a[76:78].strip() == convert.AD_ELEMENTS[b.split()[-1]].upper()
-        for a, b in zip(pdb_lines, src))
+        for a, b in zip(pdb_lines, src, strict=False))
 
 
 def sdf_mol(data: bytes):
@@ -225,8 +225,8 @@ def test_molstar_files(best_view, res, real_run):
     pdb = v.data["protein.pdb"].decode()
     src, out = atom_lines(receptor), atom_lines(pdb)
     assert len(out) == len(src) > 1000
-    assert all(a[:66] == b[:66].ljust(66) for a, b in zip(out, src))
-    elements = {b.split()[-1]: a[76:78].strip() for a, b in zip(out, src)}
+    assert all(a[:66] == b[:66].ljust(66) for a, b in zip(out, src, strict=False))
+    elements = {b.split()[-1]: a[76:78].strip() for a, b in zip(out, src, strict=False)}
     assert {"C", "NA", "OA"} <= set(elements)
     assert all(elements[t] == convert.AD_ELEMENTS[t].upper() for t in elements), elements
     assert pdb.rstrip().endswith("END")

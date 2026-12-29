@@ -8,7 +8,8 @@ See [Troubleshooting](installation.md#troubleshooting) on the installation page.
 
 ### Can I use PocketVina without a GPU?
 
-Docking needs an NVIDIA GPU. Reading results works on any computer, for example on a laptop with a copy of the
+Docking needs a compatible OpenCL GPU. See the [platform table](installation.md#install-with-pip) for NVIDIA,
+Apple silicon and AMD support. Reading results works without a GPU, for example on a laptop with a copy of the
 results folder. This covers `Results`, `show()`, `bust()` and the commands `info`, `query`, `show` and `export`.
 
 ## Runs

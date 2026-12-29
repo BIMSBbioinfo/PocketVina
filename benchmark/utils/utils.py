@@ -1,10 +1,41 @@
 from typing import Dict, Tuple, Union
+import csv
+import json
 import os
 import numpy as np
 import networkx as nx
 from rdkit import Chem
 from rdkit.Chem import GetMolFrags, FragmentOnBonds
 from rdkit.Chem.rdPartialCharges import ComputeGasteigerCharges
+
+
+def append_summary_to_csv(csv_filename: str, summary: dict, header_length: int):
+    """Keep the JSON summary in a single CSV field, including lists of missing target IDs."""
+    def scalar(value):
+        if isinstance(value, np.generic):
+            return value.item()
+        raise TypeError(f"Unsupported summary value {type(value).__name__}")
+
+    with open(csv_filename, "a", newline="") as f:
+        csv.writer(f).writerow(["Summary", *([""] * (header_length - 2)), json.dumps(summary, default=scalar)])
+
+
+def target_coverage(targets, best):
+    """Report the full list alongside the historical summary over targets with RMSD values."""
+    planned = set(targets)
+    if not planned:
+        raise ValueError("empty benchmark target list")
+    if set(best.index) - planned:
+        raise ValueError("RMSD results contain targets outside the benchmark list")
+    finite = best[np.isfinite(best)]
+    return {
+        "planned": len(planned),
+        "with_finite_rmsd": len(finite),
+        "without_finite_rmsd": sorted(planned - set(finite.index)),
+        "best_le_1_pct_of_planned": 100 * int((finite <= 1).sum()) / len(planned),
+        "best_le_2_pct_of_planned": 100 * int((finite <= 2).sum()) / len(planned),
+    }
+
 
 """
 Taken from https://github.com/dptech-corp/Uni-Dock/blob/027a13f05007ce474c7a83d547b968938f81cea0/unidock_tools/src/unidock_tools/modules/ligand_prep/torsion_tree.py

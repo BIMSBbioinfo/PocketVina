@@ -11,13 +11,15 @@
   <a href="https://colab.research.google.com/github/BIMSBbioinfo/PocketVina/blob/main/notebooks/quickstart_colab.ipynb"><img src="https://img.shields.io/badge/Google_Colab-Tutorial-F9AB00?style-for-the-badge&logo=googlecolab"/></a>
   <a href="https://colab.research.google.com/github/BIMSBbioinfo/PocketVina/blob/main/notebooks/atlas_colab.ipynb"><img src="https://img.shields.io/badge/Google_Colab-Atlas-F9AB00?style-for-the-badge&logo=googlecolab"/></a>
   <a href="https://zenodo.org/records/15733460"><img src="https://img.shields.io/badge/Zenodo-Dataset & Raw Results-1682D4?style-for-the-badge&logo=zenodo"/></a>
-  <a href="https://isocpp.org/"><img src="https://img.shields.io/badge/C++-11.4.0-00599C?style-for-the-badge&logo=cplusplus"/></a>
-  <a href="https://gcc.gnu.org/"><img src="https://img.shields.io/badge/C-11.4.0-3C2179?style-for-the-badge&logo=c"/></a>
-  <a href="https://adoptium.net/"><img src="https://img.shields.io/badge/Java-17--25-007396?style-for-the-badge&logo=openjdk"/></a>
-  <a href="https://www.python.org/downloads/release/"><img src="https://img.shields.io/badge/Python-3.9+-3776AB?style-for-the-badge&logo=python"/></a>
-  <a href="https://developer.nvidia.com/cuda-toolkit"><img src="https://img.shields.io/badge/CUDA-11.5+-76B900?style-for-the-badge&logo=nvidia"/></a>
-  <a href="https://www.khronos.org/opencl/"><img src="https://img.shields.io/badge/OpenCL-3.0-4FC08D?style-for-the-badge&logo=opencl"/></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style-for-the-badge&logo=legal"/></a>
+  <a href="https://adoptium.net/"><img src="https://img.shields.io/badge/Java-17--25-007396?logo=openjdk" alt="Java 17–25"/></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.12+-3776AB?logo=python" alt="Python 3.12+"/></a>
+  <a href="https://www.khronos.org/opencl/"><img src="https://img.shields.io/badge/OpenCL-1.2%20%7C%203.0-4FC08D?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ3aGl0ZSIgc3Ryb2tlLXdpZHRoPSIxLjUiPjxyZWN0IHg9IjMiIHk9IjMiIHdpZHRoPSIxMCIgaGVpZ2h0PSIxMCIgcng9IjEuNSIvPjxwYXRoIGQ9Ik02IDB2M200LTN2M002IDEzdjNtNC0zdjNNMCA2aDNtLTMgNGgzbTEwLTRoM20tMyA0aDMiLz48cGF0aCBzdHJva2Utd2lkdGg9IjIiIGQ9Ik01LjUgNi41aDJtMSAwaDJtLTUgM2gybTEgMGgyIi8%2BPC9zdmc%2B" alt="OpenCL 1.2 and 3.0"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ3aGl0ZSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBzdHJva2Utd2lkdGg9IjEuNSIgZD0iTTggMXYxMy41TTQuNSAxNC41aDdNMiAzLjVoMTIiLz48cGF0aCBkPSJNLjUgOS41bDMtNiAzIDZtMyAwIDMtNiAzIDYiLz48cGF0aCBmaWxsPSJ3aGl0ZSIgZD0iTS41IDkuNWEzLjI1IDMuMjUgMCAwIDAgNiAwem05IDBhMy4yNSAzLjI1IDAgMCAwIDYgMHoiLz48L3N2Zz4=" alt="MIT License"/></a>
+</p>
+
+<p align="center">
+  <a style="display:inline-block" href="https://bioinformatics.mdc-berlin.de/PocketVina/installation.html#linux-with-nvidia-or-amd"><img src="https://img.shields.io/badge/Linux_x86__64-%E2%80%8B-507600?logo=linux&logoColor=white#svgView(viewBox(0,0,105,20))" width="105" height="20" alt="Linux x86_64"/><img src="https://img.shields.io/badge/NVIDIA-507600?logo=nvidia&logoColor=white#svgView(viewBox(3,0,66,20))" width="66" height="20" alt="NVIDIA"/></a>
+  <a href="https://bioinformatics.mdc-berlin.de/PocketVina/installation.html#macbook-and-other-apple-silicon-macs"><img src="https://img.shields.io/badge/macOS_14+-Apple_silicon-303238?logo=apple&logoColor=white" alt="macOS 14+ on Apple silicon"/></a>
 </p>
 
 <p align="center">
@@ -47,8 +49,11 @@ PocketVina finds the pockets of each protein with P2Rank and docks every ligand 
 pip install pocketvina
 ```
 
-PocketVina runs on Linux with an NVIDIA GPU and needs Java 17 to 25 for P2Rank. Other ways to install (conda, Docker)
-are in the [documentation](https://bioinformatics.mdc-berlin.de/PocketVina/installation.html).
+PocketVina 0.5.0 requires Python 3.12 or later. On Linux x86_64 and Apple silicon Macs
+(macOS 14+), pip installs the native docking engine and Java 21 automatically.
+
+See the [installation guide](https://bioinformatics.mdc-berlin.de/PocketVina/installation.html)
+for GPU drivers and alternative installation methods.
 
 ## Citations
 

@@ -124,7 +124,7 @@ class _Atoms:
         if not rows:
             empty = np.empty(0, dtype=object)
             return cls(empty, np.empty(0, dtype=np.int64), empty, empty, empty, np.empty((0, 3)))
-        chain, seq, icode, name, element, x, y, z = zip(*rows)
+        chain, seq, icode, name, element, x, y, z = zip(*rows, strict=False)
         return cls(np.array(chain, dtype=object), np.array(seq, dtype=np.int64), np.array(icode, dtype=object),
                    np.array(name, dtype=object), np.array(element, dtype=object),
                    np.column_stack([x, y, z]).astype(np.float64))
@@ -328,7 +328,7 @@ def near_residues(atoms: _Atoms, xyz: np.ndarray, radius: float) -> List[Residue
         return []
     d2 = ((atoms.xyz[idx, None, :] - xyz[None, :, :]) ** 2).sum(axis=-1).min(axis=1)
     best: Dict[tuple, Residue] = {}
-    for i, d in zip(idx[d2 <= radius * radius], np.sqrt(d2[d2 <= radius * radius])):
+    for i, d in zip(idx[d2 <= radius * radius], np.sqrt(d2[d2 <= radius * radius]), strict=False):
         key = (atoms.chain[i], int(atoms.seq[i]), atoms.icode[i])
         if key not in best or d < best[key].distance:
             best[key] = Residue(key[0], key[1], key[2], atoms.name[i], round(float(d), 2))
@@ -343,7 +343,7 @@ def _ligand_atoms(data: bytes, fmt: str) -> Tuple[List[str], np.ndarray]:
         mol = Chem.MolFromMolBlock(text, sanitize=False, removeHs=False)
         if mol is not None and mol.GetNumConformers():
             pos = mol.GetConformer().GetPositions()
-            for atom, p in zip(mol.GetAtoms(), pos):
+            for atom, p in zip(mol.GetAtoms(), pos, strict=False):
                 if atom.GetAtomicNum() > 1:
                     elements.append(atom.GetSymbol())
                     xyz.append(p)
@@ -615,7 +615,7 @@ def _residue_expression(r: Residue):
 
 def _residue_elements(atoms: _Atoms, residues: Sequence[Residue]) -> List[str]:
     keys = {(r.chain, r.seq, r.icode) for r in residues}
-    return sorted({e for c, s, i, e in zip(atoms.chain, atoms.seq, atoms.icode, atoms.element)
+    return sorted({e for c, s, i, e in zip(atoms.chain, atoms.seq, atoms.icode, atoms.element, strict=False)
                    if (c, int(s), i) in keys})
 
 
@@ -693,7 +693,7 @@ def _molstar_modes(receptor: _Receptor, poses: List[_Pose], residues_per_pose, *
     mvs = _molviewspec()
     data = {receptor.file_name: receptor.data}
     snapshots = []
-    for pose, residues in zip(poses, residues_per_pose):
+    for pose, residues in zip(poses, residues_per_pose, strict=False):
         builder = mvs.create_builder()
         ligand_file = pose.file_name(f"mode{pose.mode}")
         data[ligand_file] = pose.data

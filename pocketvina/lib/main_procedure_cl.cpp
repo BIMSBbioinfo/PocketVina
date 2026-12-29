@@ -1,6 +1,10 @@
 // Modified by the PocketVina authors.
 #include "cache.h"
 #include "wrapcl.h"
+#include "search_launch.h"
+#include <atomic>
+#include <limits>
+#include <memory>
 #include "monte_carlo.h"
 #include "coords.h"
 #include "mutate.h"
@@ -9,8 +13,6 @@
 #include "szv_grid.h"
 #include <thread>
 
-#include "commonMacros.h"
-#include "wrapcl.h"
 #include "random.h"
 #include <iostream>
 #include <fstream>
@@ -21,7 +23,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <system_error>
-#include <experimental/filesystem>
+#include <filesystem>
 
 #include <stdio.h>
 
@@ -30,12 +32,12 @@ using namespace std;
 /**************************************************************************/
 /*************************    OpenCL kernel cache    **********************/
 /**************************************************************************/
-// <opencl_binary_path>/Kernel{1,2}_Opt.bin are loaded when both exist and the driver accepts them; otherwise both
+// <opencl_binary_path>/Kernel{1,2}_single.bin are loaded when both exist and the driver accepts them; otherwise both
 // kernels are built from the sources under $POCKETVINA_KERNEL_SRC (default ".": OpenCL/src/kernels/*.cl and
 // OpenCL/inc) and saved there, unless that is the working directory or inside the kernel source directory.
 // Building the engine with -DBUILD_KERNEL_FROM_SOURCE always rebuilds.
 
-static const char* const kernel_binary_names[2] = { "Kernel1_Opt.bin", "Kernel2_Opt.bin" };
+static const char* const kernel_binary_names[2] = { "Kernel1_single.bin", "Kernel2_single.bin" };
 
 // The order of files is important!
 static const std::vector<std::string> kernel1_sources = { "code_head.cl", "kernel1.cl" };
@@ -44,12 +46,12 @@ static const std::vector<std::string> kernel2_sources = { "code_head.cl", "mutat
 
 static bool is_regular_file(const std::string& path) {
 	std::error_code ec;
-	return std::experimental::filesystem::is_regular_file(path, ec);
+	return std::filesystem::is_regular_file(path, ec);
 }
 
 // True if path is root or inside it; a path that does not exist yet is judged by its nearest existing parent.
 static bool is_inside(const std::string& path, const std::string& root) {
-	namespace fs = std::experimental::filesystem;
+	namespace fs = std::filesystem;
 	std::error_code ec;
 	fs::path p = fs::absolute(path);
 	while (!fs::exists(p, ec) && p.has_relative_path()) p = p.parent_path();
@@ -64,7 +66,7 @@ static bool is_inside(const std::string& path, const std::string& root) {
 }
 
 // NULL if the file cannot be read or the driver rejects it (e.g. built for another device or driver version).
-static cl_program load_program_binary(cl_context context, cl_device_id* devices, const std::string& path) {
+static cl_program load_program_binary(const OpenCLSession& session, const std::string& path) {
 	std::ifstream f(path.c_str(), std::ios::in | std::ios::binary);
 	if (!f) return NULL;
 	std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
@@ -72,19 +74,20 @@ static cl_program load_program_binary(cl_context context, cl_device_id* devices,
 	const unsigned char* binary = (const unsigned char*)data.data();
 	size_t size = data.size();
 	cl_int binary_status = CL_SUCCESS, err;
-	cl_program program = clCreateProgramWithBinary(context, 1, devices, &size, &binary, &binary_status, &err);
+	const auto device = session.device();
+	cl_program program = clCreateProgramWithBinary(session.context(), 1, &device, &size, &binary, &binary_status, &err);
 	if (err != CL_SUCCESS || binary_status != CL_SUCCESS) {
 		if (program != NULL) clReleaseProgram(program);
 		return NULL;
 	}
-	if (clBuildProgram(program, 1, devices, NULL, NULL, NULL) != CL_SUCCESS) {
+	if (clBuildProgram(program, 1, &device, NULL, NULL, NULL) != CL_SUCCESS) {
 		clReleaseProgram(program);
 		return NULL;
 	}
 	return program;
 }
 
-static cl_program build_program_from_source(cl_context context, cl_device_id* devices, const std::string& src_root,
+static cl_program build_program_from_source(const OpenCLSession& session, const std::string& src_root,
 											const std::vector<std::string>& files) {
 	std::string source;
 	for (size_t i = 0; i < files.size(); i++) {
@@ -101,10 +104,10 @@ static cl_program build_program_from_source(cl_context context, cl_device_id* de
 	const char* source_ptr = source.c_str();
 	size_t source_size = source.size();
 	cl_int err;
-	cl_program program = clCreateProgramWithSource(context, 1, &source_ptr, &source_size, &err); checkErr(err);
+	cl_program program = clCreateProgramWithSource(session.context(), 1, &source_ptr, &source_size, &err); checkErr(err);
 	std::string include_path = src_root + "/OpenCL/inc";
 	if (include_path.find_first_of(" \t") != std::string::npos) include_path = "\"" + include_path + "\"";
-	SetupBuildProgramWithSource(program, NULL, devices, include_path, "");
+	session.build(program, include_path);
 	return program;
 }
 
@@ -138,8 +141,10 @@ static bool save_program_binary(cl_program program, const std::string& path) {
 	return ok;
 }
 
-static void setup_kernel_programs(cl_program programs[2], cl_context context, cl_device_id* devices,
+static void setup_kernel_programs(cl_kernel kernels[2], const OpenCLSession& session,
 								  const std::string& binary_dir) {
+	const char names[][50] = {"kernel1", "kernel2_single"};
+	cl_program programs[2] = {};
 	const std::string dir = binary_dir.empty() ? std::string(".") : binary_dir;
 	const std::string paths[2] = { dir + "/" + kernel_binary_names[0], dir + "/" + kernel_binary_names[1] };
 #ifdef BUILD_KERNEL_FROM_SOURCE
@@ -148,18 +153,20 @@ static void setup_kernel_programs(cl_program programs[2], cl_context context, cl
 	const bool always_rebuild = false;
 #endif
 	if (!always_rebuild && is_regular_file(paths[0]) && is_regular_file(paths[1])) {
-		programs[0] = load_program_binary(context, devices, paths[0]);
-		programs[1] = programs[0] != NULL ? load_program_binary(context, devices, paths[1]) : NULL;
-		if (programs[0] != NULL && programs[1] != NULL) {
+		programs[0] = load_program_binary(session, paths[0]);
+		programs[1] = programs[0] != NULL ? load_program_binary(session, paths[1]) : NULL;
+		const bool ready = programs[1] && SetupKernel(kernels, programs, 2, names) == CL_SUCCESS;
+		for (auto program : programs)
+			if (program) checkErr(clReleaseProgram(program));
+		if (ready) {
 			printf("\nLoaded OpenCL kernels from %s", dir.c_str()); fflush(stdout);
 			return;
 		}
-		if (programs[0] != NULL) clReleaseProgram(programs[0]);
 		printf("\nCannot load the OpenCL kernels in %s (built for another device or driver?), rebuilding them",
 			   dir.c_str()); fflush(stdout);
 	}
 
-	namespace fs = std::experimental::filesystem;
+	namespace fs = std::filesystem;
 	const char* src_env = getenv("POCKETVINA_KERNEL_SRC");
 	const std::string src_root = (src_env != NULL && src_env[0] != '\0') ? std::string(src_env) : std::string(".");
 	// Never write into the working directory (an opencl_binary_path left at its default "." means "no cache") nor
@@ -178,9 +185,18 @@ static void setup_kernel_programs(cl_program programs[2], cl_context context, cl
 	const std::vector<std::string>* sources[2] = { &kernel1_sources, &kernel2_sources };
 	for (int i = 0; i < 2; i++) {
 		printf(i == 0 ? "\n\nBuild kernel %d from source" : "\nBuild kernel %d from source", i + 1); fflush(stdout);
-		programs[i] = build_program_from_source(context, devices, src_root, *sources[i]);
-		if (not_saved == NULL) saved = save_program_binary(programs[i], paths[i]) && saved;
+		programs[i] = build_program_from_source(session, src_root, *sources[i]);
 	}
+	// A user-specified source tree can belong to the previous engine. Validate
+	// both entry points before publishing either binary into a shared cache.
+	const auto err = SetupKernel(kernels, programs, 2, names);
+	for (int i = 0; i < 2; ++i) {
+		if (err == CL_SUCCESS && !not_saved) saved = save_program_binary(programs[i], paths[i]) && saved;
+		checkErr(clReleaseProgram(programs[i]));
+	}
+	if (err == CL_INVALID_KERNEL_NAME)
+		throw std::runtime_error("OpenCL kernel sources do not match this engine: check POCKETVINA_KERNEL_SRC");
+	checkErr(err);
 	if (not_saved != NULL)
 		printf("\nOpenCL kernels not saved: opencl_binary_path %s", not_saved);
 	else if (saved)
@@ -190,7 +206,8 @@ static void setup_kernel_programs(cl_program programs[2], cl_context context, cl
 	fflush(stdout);
 }
 
-volatile enum { FINISH, DOCKING, ABORT} status;
+enum DockStatus { FINISH, DOCKING, ABORT };
+static std::atomic<DockStatus> status{FINISH};
 void print_process() {
 	int count = 0;
 	printf("\n");
@@ -233,7 +250,8 @@ std::vector<output_type> cl_to_vina(output_type_cl result_ptr[],
 	std::vector<output_type> results_vina;
 	int num_atoms;
 	for (int i = 0; i < thread; i++) {
-		output_type_cl tmp = result_ptr[i];
+		const auto& tmp = result_ptr[i];
+		pocketvina::check_search_energy(tmp.e, i);
 		ligand_atom_coords_cl tmp_coords = result_coords_ptr[i];
 		conf tmp_c;
 		tmp_c.ligands.resize(1);
@@ -257,41 +275,31 @@ std::vector<output_type> cl_to_vina(output_type_cl result_ptr[],
 	return results_vina;
 }
 
-void main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalculate& p, const parallel_mc par,
+bool main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalculate& p, const parallel_mc par,
 	const vec& corner1, const vec& corner2, const int seed, std::vector<output_container>& outs, std::string opencl_binary_path,
-	const std::vector<std::vector<std::string>> ligand_names, const int rilc_bfgs) {
+	const std::vector<std::string>& out_names, const int rilc_bfgs) {
 
 /**************************************************************************/
 /***************************    OpenCL Init    ****************************/
 /**************************************************************************/
 
 	cl_int err;
-	cl_platform_id* platforms;
-	cl_device_id* devices;
-	cl_context context;
-	cl_command_queue queue;
-	cl_int gpu_platform_id = 0;
-	SetupPlatform(&platforms, &gpu_platform_id);
-	SetupDevice(platforms, &devices, gpu_platform_id);
-	SetupContext(platforms, devices, &context, 1, gpu_platform_id);
-	SetupQueue(&queue, context, devices);
-	cl_program programs[2];
+	const auto launch = pocketvina::search_launch(par.mc.thread);
+	OpenCLSession session;
+	cl_ulong max_bytes = 0;
+	checkErr(clGetDeviceInfo(session.device(), CL_DEVICE_MAX_MEM_ALLOC_SIZE, sizeof(max_bytes), &max_bytes, nullptr));
+	pocketvina::check_search_buffer(par.mc.thread, sizeof(output_type_cl), max_bytes);
+	pocketvina::check_search_buffer(par.mc.thread, sizeof(ligand_atom_coords_cl), max_bytes);
+	const auto context = session.context();
+	const auto queue = session.queue();
+	cl_kernel kernels[2];
 
 	//printf("\nSearch depth is set to %d", par.mc.search_depth);
 	printf("\nUsing random seed: %d", seed);
 
-	setup_kernel_programs(programs, context, devices, opencl_binary_path);
+	setup_kernel_programs(kernels, session, opencl_binary_path);
 
-	err = clUnloadPlatformCompiler(platforms[gpu_platform_id]); checkErr(err);
-	//Set kernel arguments
-	cl_kernel kernels[2];
-	char kernel_name[][50] = { "kernel1","kernel2"};
-	SetupKernel(kernels, programs, 2, kernel_name);
-
-	size_t max_wg_size; // max work item within one work group
-	size_t max_wi_size[3]; // max work item within each dimension(global)
-	err = clGetDeviceInfo(devices[0], CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(size_t), &max_wg_size, NULL); checkErr(err);
-	err = clGetDeviceInfo(devices[0], CL_DEVICE_MAX_WORK_ITEM_SIZES, 3 * sizeof(size_t), &max_wi_size, NULL); checkErr(err);
+	err = clUnloadPlatformCompiler(session.platform()); checkErr(err);
 
 	/**************************************************************************/
 	/************************    Original Vina code    ************************/
@@ -437,7 +445,7 @@ void main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 	//mis_ptr->max_bfgs_steps = quasi_newton_par_max_steps;
 	//mis_ptr->search_depth = par.mc.search_depth;
 	mis_ptr->mutation_amplitude = par.mc.mutation_amplitude;
-	mis_ptr->total_wi = max_wi_size[0] * max_wi_size[1];
+	mis_ptr->total_wi = 0; // reserved: keep the shared structure layout, no work-item stride
 	mis_ptr->thread = par.mc.thread;
 	mis_ptr->ar_mi = ig.m_data.m_i;
 	mis_ptr->ar_mj = ig.m_data.m_j;
@@ -519,35 +527,25 @@ void main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 /************************    Kernel2    ***********************/
 /**************************************************************************/
 	int num_ligands = ms.size();
-	std::vector<random_maps*>			rand_maps_ptrs		(num_ligands);
-	std::vector<output_type_cl*>		ric_ptrs			(num_ligands);
-	std::vector<m_cl*>					m_ptrs				(num_ligands);
-	std::vector<ligand_atom_coords_cl*> result_coords_ptrs	(num_ligands);
-	std::vector<output_type_cl*>		result_ptrs			(num_ligands);
-	std::vector<int>					torsion_sizes		(num_ligands);
-
-	std::vector<cl_mem> ric_gpus			(num_ligands);
-	std::vector<cl_mem> m_gpus				(num_ligands);
-	std::vector<cl_mem> random_maps_gpus	(num_ligands);
-	std::vector<cl_mem> result_coords_gpus	(num_ligands);
-	std::vector<cl_mem> result_gpus			(num_ligands);
-
-	std::vector<cl_event> ligands_events	(num_ligands);
-
-
+	bool all_ok = true;
+#ifdef TIME_ANALYSIS
+	std::vector<cl_event> ligands_events(num_ligands);
+#endif
 	for (int ligand_count = 0; ligand_count < num_ligands; ligand_count++) {
 # ifndef NDEBUG
-		printf("\nDocking ligand: %s", ligand_names[ligand_count][0].c_str());
+		printf("\nDocking ligand: %s", out_names[ligand_count].c_str());
 # endif
+	cl_mem ric_gpu = nullptr, m_gpu = nullptr, random_maps_gpu = nullptr;
+	cl_mem result_coords_gpu = nullptr, result_gpu = nullptr;
+	cl_event event = nullptr;
 	try {
 		model m = ms[ligand_count];
 		if(m.atoms.size() >= MAX_NUM_OF_ATOMS){throw std::runtime_error("Ligand too large!");}
 		output_type tmp = tmps[ligand_count];
-		torsion_sizes[ligand_count] = tmp.c.ligands[0].torsions.size();
+		int torsion_size = tmp.c.ligands[0].torsions.size();
 		if (tmp.c.ligands[0].torsions.size() >= MAX_NUM_OF_LIG_TORSION) { throw std::runtime_error("Ligand too large!"); }
 		// Generate random maps
-		rand_maps_ptrs[ligand_count] = (random_maps*)malloc(sizeof(random_maps));
-		random_maps* rand_maps_ptr = rand_maps_ptrs[ligand_count];
+		auto rand_maps_ptr = std::make_unique<random_maps>();
 		for (int i = 0; i < MAX_NUM_OF_RANDOM_MAP; i++) {
 			rand_maps_ptr->int_map[i] = random_int(0, int(tmp.c.ligands[0].torsions.size()), generator);
 			rand_maps_ptr->pi_map[i] = random_fl(-pi, pi, generator);
@@ -561,8 +559,7 @@ void main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 		size_t rand_maps_size = sizeof(*rand_maps_ptr);
 
 		// Preparing random initial conformations
-		ric_ptrs[ligand_count] = (output_type_cl*)malloc(par.mc.thread * sizeof(output_type_cl));
-		output_type_cl* ric_ptr = ric_ptrs[ligand_count];
+		auto ric_ptr = std::make_unique<output_type_cl[]>(par.mc.thread);
 		for (int i = 0; i < par.mc.thread; i++) {
 			tmp.c.randomize(corner1, corner2, generator);
 			for (int j = 0; j < 3; j++)ric_ptr[i].position[j] = tmp.c.ligands[0].rigid.position[j];
@@ -575,8 +572,7 @@ void main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 		size_t ric_size = par.mc.thread * sizeof(output_type_cl);
 
 		// Preparing m related data
-		m_ptrs[ligand_count] = (m_cl*)malloc(sizeof(m_cl));
-		m_cl* m_ptr = m_ptrs[ligand_count];
+		auto m_ptr = std::make_unique<m_cl>();
 		for (int i = 0; i < m.atoms.size(); i++) {
 			m_ptr->atoms[i].types[0] = m.atoms[i].el;// To store 4 atoms types (el, ad, xs, sy)
 			m_ptr->atoms[i].types[1] = m.atoms[i].ad;
@@ -677,114 +673,73 @@ void main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 		m_ptr->m_num_movable_atoms = m.num_movable_atoms();
 		size_t m_size = sizeof(m_cl);
 
-		// Init ligand atom coords
-		result_coords_ptrs[ligand_count] = (ligand_atom_coords_cl*)malloc(par.mc.thread * sizeof(ligand_atom_coords_cl));
+		auto result_coords = std::make_unique<ligand_atom_coords_cl[]>(par.mc.thread);
+		auto results = std::make_unique<output_type_cl[]>(par.mc.thread);
+		const size_t coords_size = par.mc.thread * sizeof(ligand_atom_coords_cl);
+		const size_t results_size = par.mc.thread * sizeof(output_type_cl);
+		// An unwritten slot must never masquerade as an energy of zero.
+		for (int i = 0; i < par.mc.thread; ++i)
+			results[i].e = std::numeric_limits<float>::infinity();
 
-		// Init results
-		result_ptrs[ligand_count] = (output_type_cl*)malloc(par.mc.thread * sizeof(output_type_cl));
+		CreateDeviceBuffer(&ric_gpu, CL_MEM_READ_ONLY, ric_size, context);
+		CreateDeviceBuffer(&m_gpu, CL_MEM_READ_WRITE, m_size, context);
+		CreateDeviceBuffer(&random_maps_gpu, CL_MEM_READ_ONLY, rand_maps_size, context);
+		CreateDeviceBuffer(&result_coords_gpu, CL_MEM_WRITE_ONLY, coords_size, context);
+		CreateDeviceBuffer(&result_gpu, CL_MEM_WRITE_ONLY, results_size, context);
+		checkErr(clEnqueueWriteBuffer(queue, ric_gpu, CL_FALSE, 0, ric_size, ric_ptr.get(), 0, nullptr, nullptr));
+		checkErr(clEnqueueWriteBuffer(queue, m_gpu, CL_FALSE, 0, m_size, m_ptr.get(), 0, nullptr, nullptr));
+		checkErr(clEnqueueWriteBuffer(queue, random_maps_gpu, CL_FALSE, 0, rand_maps_size, rand_maps_ptr.get(), 0, nullptr, nullptr));
+		checkErr(clEnqueueWriteBuffer(queue, result_gpu, CL_FALSE, 0, results_size, results.get(), 0, nullptr, nullptr));
+		checkErr(clFinish(queue));
 
-
-		//cl_mem ric_gpu;
-		CreateDeviceBuffer(&ric_gpus[ligand_count], CL_MEM_READ_ONLY, ric_size, context);
-		err = clEnqueueWriteBuffer(queue, ric_gpus[ligand_count], false, 0, ric_size, ric_ptr, 0, NULL, NULL); checkErr(err);
-
-		//cl_mem m_gpu;
-		CreateDeviceBuffer(&m_gpus[ligand_count], CL_MEM_READ_WRITE, m_size, context);
-		err = clEnqueueWriteBuffer(queue, m_gpus[ligand_count], false, 0, m_size, m_ptr, 0, NULL, NULL); checkErr(err);
-
-
-		//cl_mem random_maps_gpu;
-		CreateDeviceBuffer(&random_maps_gpus[ligand_count], CL_MEM_READ_ONLY, rand_maps_size, context);
-		err = clEnqueueWriteBuffer(queue, random_maps_gpus[ligand_count], false, 0, rand_maps_size, rand_maps_ptr, 0, NULL, NULL); checkErr(err);
-
-		//cl_mem result_coords_gpu;
-		CreateDeviceBuffer(&result_coords_gpus[ligand_count], CL_MEM_WRITE_ONLY, mis_ptr->thread * sizeof(ligand_atom_coords_cl), context);
-		err = clEnqueueWriteBuffer(queue, result_coords_gpus[ligand_count], false, 0, mis_ptr->thread * sizeof(ligand_atom_coords_cl),
-			result_coords_ptrs[ligand_count], 0, NULL, NULL); checkErr(err);
-
-		//cl_mem results_gpu;
-		CreateDeviceBuffer(&result_gpus[ligand_count], CL_MEM_WRITE_ONLY, par.mc.thread * sizeof(output_type_cl), context);
-		err = clEnqueueWriteBuffer(queue, result_gpus[ligand_count], false, 0, par.mc.thread * sizeof(output_type_cl),
-			result_ptrs[ligand_count], 0, NULL, NULL); checkErr(err);
-
-		clFinish(queue);
-
-		SetKernelArg(kernels[1], 0, sizeof(cl_mem), &ric_gpus[ligand_count]);
-		SetKernelArg(kernels[1], 1, sizeof(cl_mem), &m_gpus[ligand_count]);
+		SetKernelArg(kernels[1], 0, sizeof(cl_mem), &ric_gpu);
+		SetKernelArg(kernels[1], 1, sizeof(cl_mem), &m_gpu);
 		SetKernelArg(kernels[1], 2, sizeof(cl_mem), &pre_gpu);
 		SetKernelArg(kernels[1], 3, sizeof(cl_mem), &grids_gpu);
-		SetKernelArg(kernels[1], 4, sizeof(cl_mem), &random_maps_gpus[ligand_count]);
-		SetKernelArg(kernels[1], 5, sizeof(cl_mem), &result_coords_gpus[ligand_count]);
-		SetKernelArg(kernels[1], 6, sizeof(cl_mem), &result_gpus[ligand_count]);
+		SetKernelArg(kernels[1], 4, sizeof(cl_mem), &random_maps_gpu);
+		SetKernelArg(kernels[1], 5, sizeof(cl_mem), &result_coords_gpu);
+		SetKernelArg(kernels[1], 6, sizeof(cl_mem), &result_gpu);
 		SetKernelArg(kernels[1], 7, sizeof(cl_mem), &mis_gpu);
-		SetKernelArg(kernels[1], 8, sizeof(int),	&torsion_sizes[ligand_count]);
+		SetKernelArg(kernels[1], 8, sizeof(int),	&torsion_size);
 		SetKernelArg(kernels[1], 9, sizeof(int),	&par.mc.search_depth[ligand_count]);
 		SetKernelArg(kernels[1], 10, sizeof(int),	&par.mc.ssd_par.bfgs_steps[ligand_count]);
 		SetKernelArg(kernels[1], 11, sizeof(int),	&rilc_bfgs);
 
-		size_t kernel2_global_size[2] = { 512, 32 };
-		size_t kernel2_local_size[2] = { 16,2 };
+		checkErr(clEnqueueNDRangeKernel(queue, kernels[1], 2, nullptr, launch.global.data(), launch.local.data(),
+			0, nullptr, &event));
+		checkErr(clWaitForEvents(1, &event));
+		checkErr(clEnqueueReadBuffer(queue, result_gpu, CL_FALSE, 0, results_size, results.get(), 0, nullptr, nullptr));
+		checkErr(clEnqueueReadBuffer(queue, result_coords_gpu, CL_TRUE, 0, coords_size, result_coords.get(), 0, nullptr, nullptr));
 
-		err = clEnqueueNDRangeKernel(queue, kernels[1], 2, 0, kernel2_global_size, kernel2_local_size,
-			0, NULL, &ligands_events[ligand_count]); checkErr(err);
-
-		clWaitForEvents(1, &ligands_events[ligand_count]);
-		
-		err = clEnqueueReadBuffer(queue, result_gpus[ligand_count], false, 0, par.mc.thread * sizeof(output_type_cl),
-			result_ptrs[ligand_count], 0, NULL, NULL); checkErr(err);
-
-		err = clEnqueueReadBuffer(queue, result_coords_gpus[ligand_count], false, 0, par.mc.thread * sizeof(ligand_atom_coords_cl),
-			result_coords_ptrs[ligand_count], 0, NULL, NULL); checkErr(err);
-
-		clFinish(queue);
-
-		std::vector<output_type> result_vina = cl_to_vina(result_ptrs[ligand_count], result_coords_ptrs[ligand_count],
-			par.mc.thread, torsion_sizes[ligand_count]);
-		// if empty, something goes wrong in the device part
-		if (result_vina.size() == 0) {
-			status = ABORT;
-# ifdef NDEBUG
-			console_thread.join();
-# endif
-			exit(-1);
-		}
-
-		// Write back to vina
-		for (int i = 0; i < par.mc.thread; i++) {
-			//assert(result_vina[i].coords.size()== mis_ptr->)
-			add_to_output_container(outs[ligand_count], result_vina[i], par.mc.min_rmsd, par.mc.num_saved_mins);
-		}
-		// VINA_CHECK(!outs[ligand_count].empty());
-		// VINA_CHECK(outs[ligand_count].front().e <= outs[ligand_count].back().e);
-
-		free(rand_maps_ptrs[ligand_count]);
-		free(ric_ptrs[ligand_count]);
-		free(m_ptrs[ligand_count]);
-		free(result_coords_ptrs[ligand_count]);
-		free(result_ptrs[ligand_count]);
-
-
-
-		err = clReleaseMemObject(result_coords_gpus[ligand_count]); checkErr(err);
-		err = clReleaseMemObject(result_gpus[ligand_count]);		checkErr(err);
-		err = clReleaseMemObject(ric_gpus[ligand_count]);			checkErr(err);
-		err = clReleaseMemObject(m_gpus[ligand_count]);				checkErr(err);
-		err = clReleaseMemObject(random_maps_gpus[ligand_count]);	checkErr(err);
-		
-#ifndef TIME_ANALYSIS
-		err = clReleaseEvent(ligands_events[ligand_count]);			checkErr(err);
-#endif // !TIME_ANALYSIS
+		const auto poses = cl_to_vina(results.get(), result_coords.get(), par.mc.thread, torsion_size);
+		for (const auto& pose : poses)
+			add_to_output_container(outs[ligand_count], pose, par.mc.min_rmsd, par.mc.num_saved_mins);
 	}
-	catch(...){
-		continue;
+	catch (const std::exception& e) {
+		std::cerr << "\nDocking failed for " << out_names[ligand_count] << ": " << e.what() << std::endl;
+		outs[ligand_count].clear();
+		all_ok = false;
 	}
+	catch (...) {
+		std::cerr << "\nDocking failed for " << out_names[ligand_count] << ": unexpected error" << std::endl;
+		outs[ligand_count].clear();
+		all_ok = false;
+	}
+	for (auto buffer : {ric_gpu, m_gpu, random_maps_gpu, result_coords_gpu, result_gpu})
+		if (buffer) checkErr(clReleaseMemObject(buffer));
+#ifdef TIME_ANALYSIS
+	ligands_events[ligand_count] = event;
+#else
+	if (event) checkErr(clReleaseEvent(event));
+#endif
 	}
 
+	for (auto kernel : kernels) checkErr(clReleaseKernel(kernel));
 	free(mis_ptr);
 	err = clReleaseMemObject(mis_gpu);		checkErr(err);
 	err = clReleaseMemObject(grids_gpu);	checkErr(err);
 	err = clReleaseMemObject(pre_gpu);		checkErr(err);
-	status = FINISH;
+	status = all_ok ? FINISH : ABORT;
 # ifdef NDEBUG
 	console_thread.join(); // wait the thread finish
 # endif
@@ -799,6 +754,7 @@ void main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 	}
 	for (int ligand_count = 0; ligand_count < ms.size(); ligand_count++) {
 		cl_event event_tmp = ligands_events[ligand_count];
+		if (!event_tmp) continue;
 		err = clGetEventProfilingInfo(event_tmp, CL_PROFILING_COMMAND_START, sizeof(time_start), &time_start, NULL); checkErr(err);
 		err = clGetEventProfilingInfo(event_tmp, CL_PROFILING_COMMAND_END, sizeof(time_end), &time_end, NULL); checkErr(err);
 		total_time = time_end - time_start;
@@ -809,7 +765,7 @@ void main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 		std::ofstream file(log_file, std::ios::app);
 		if (file.is_open())
 		{
-			file << "QuickVina 2-GPU3 monte carlo runtime of ligand " << ligand_names[ligand_count][0] << " = " << std::setprecision(5) << (total_time / 1000000000.0) << " s" << std::endl;
+			file << "QuickVina 2-GPU3 monte carlo runtime of ligand " << out_names[ligand_count] << " = " << std::setprecision(5) << (total_time / 1000000000.0) << " s" << std::endl;
 			file.close();
 		}
 	}
@@ -825,4 +781,5 @@ void main_procedure_cl(cache& c, const std::vector<model>& ms,  const precalcula
 			file.close();
 		}
 #endif
+	return all_ok;
 }

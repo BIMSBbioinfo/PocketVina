@@ -1,0 +1,83 @@
+name: Ubuntu wheel
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main, dev]
+    paths:
+      - "pocketvina/**"
+      - "pyproject.toml"
+      - "setup.py"
+      - "MANIFEST.in"
+      - "tests/fake_engine.py"
+      - ".github/scripts/**"
+      - ".github/actions/setup-wheel/**"
+      - ".github/constraints.txt"
+      - ".github/workflows/wheel-*.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Linux x86_64 wheel and sdist
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu@sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 30
+    steps:
+      - name: Install Jammy build and runtime libraries
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          apt-get update -o APT::Update::Error-Mode=any
+          apt-get install -y --no-install-recommends git curl ca-certificates bzip2 build-essential clang opencl-c-headers \
+            libxrender1 libxext6 libfreetype6 libfontconfig1 libglib2.0-0 libgomp1
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/setup-wheel
+      - name: Install Linux wheel repair tools
+        run: |
+          set -euo pipefail
+          uv pip install --python "$(command -v python)" --only-binary :all: --strict \
+            packaging==26.4 wheel==0.45.1 auditwheel==6.8.2
+          echo 'patchelf==0.19.2.0 --hash=sha256:334b748164745664a9bc20cd18eca102434549131cb8e205b822a5ba464bf477' > "$RUNNER_TEMP/patchelf.txt"
+          uv pip install --python "$(command -v python)" --only-binary :all: --require-hashes -r "$RUNNER_TEMP/patchelf.txt"
+          test "$(patchelf --version)" = 'patchelf 0.19.2'
+          uv pip check --python "$(command -v python)"
+      - name: Build engine, sdist and wheel, bundle ocl-icd and test the installed wheel
+        run: bash .github/scripts/linux-wheel.sh
+      - name: Version = tag
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          for pattern in "pocketvina-${TAG#v}.tar.gz" "pocketvina-${TAG#v}-py3-*.whl"; do
+            if ! compgen -G "dist/$pattern" > /dev/null; then
+              echo "::error::no dist/$pattern: the tag $TAG does not match pocketvina.__version__ (pocketvina/__init__.py)"
+              exit 1
+            fi
+          done
+      - name: Checksums
+        run: |
+          {
+            echo "### Python packages"
+            echo '```'
+            (cd dist && sha256sum -- *)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Test the same wheel on newer Python versions
+        run: bash .github/scripts/check-wheel.sh 3.13.18 3.14.10
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: python-dist-linux
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90

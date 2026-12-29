@@ -190,7 +190,7 @@ def ligands_sha256(table) -> str:
     table = tables.to_arrow(table, tables.LIGANDS)
     h = hashlib.sha256(json.dumps(table.schema.names).encode())
     for batch in table.to_batches(max_chunksize=8192):
-        for row in zip(*(col.to_pylist() for col in batch.columns)):
+        for row in zip(*(col.to_pylist() for col in batch.columns), strict=False):
             h.update(json.dumps(row, separators=(",", ":")).encode())
             h.update(b"\n")
     return h.hexdigest()

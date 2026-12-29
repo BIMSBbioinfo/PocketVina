@@ -1,5 +1,22 @@
 # GPUs and GPU sharing
 
+## Testing a laptop GPU
+
+Run `pocketvina setup gpu` to check the OpenCL device and queue. To time a small run on a MacBook or a Linux
+laptop, run this command in the `pocketvina-example` folder from the [quick start](quickstart.md).
+
+```bash
+pocketvina bench gpu --protein example/proteins/1fbl.pdb --ligands example/ligands.txt \
+    --n-ligands 3 --procs 1 --thread 1000 --out bench-laptop
+```
+
+Check `ligands_docked`, `failed_calls` and `wall_s` in `bench-laptop/bench_gpu.csv`. The timing excludes the
+warm-up call. Record the chip, OS and PocketVina versions when sharing timings. See [GPU selection](installation.md#select-a-gpu-vendor)
+to test a specific vendor. On Apple silicon and AMD, leave `--gpu` and `--gpus` unset. Automatic scheduling
+uses one engine, and NVIDIA memory and utilisation columns stay empty.
+
+## NVIDIA scheduling
+
 A run uses one GPU, the first visible one. With SLURM, this is the GPU assigned to the job. PocketVina docks as many
 pockets at the same time as the free GPU memory holds, about 6.4 GB each: 3 on a 24 GB Tesla P40 and 5 on a 40 GB
 A100. The other pockets wait for a free slot.

@@ -150,6 +150,33 @@ def test_dock_help_documents_the_config_file_and_exit_codes():
         assert needle in text, needle
 
 
+def test_setup_gpu_runs_selected_engine(tmp_path, monkeypatch):
+    exe = tmp_path / "engine"
+    exe.write_text('#!/bin/sh\ntest "$1" = --check-gpu || exit 1\necho "OpenCL queue ready"\n')
+    exe.chmod(0o755)
+    monkeypatch.setenv("POCKETVINA_ENGINE", str(exe))
+    assert "OpenCL queue ready" in ok(invoke("setup", "gpu")).stdout
+    exe.write_text('#!/bin/sh\necho CL_DEVICE_NOT_FOUND >&2\nexit 1\n')
+    result = invoke("setup", "gpu")
+    assert result.exit_code == 1 and "CL_DEVICE_NOT_FOUND" in result.output
+    exe.write_text('#!/bin/sh\necho "usage: --help"\n')
+    assert invoke("setup", "gpu").exit_code == 1
+    monkeypatch.setenv("POCKETVINA_ENGINE", str(tmp_path / "missing"))
+    assert invoke("setup", "gpu").exit_code == 1
+
+
+def test_setup_gpu_retries_invalid_vendor_path(tmp_path, monkeypatch):
+    exe = tmp_path / "engine"
+    exe.write_text('#!/bin/sh\nif [ -n "$OCL_ICD_VENDORS" ]; then echo CL_PLATFORM_NOT_FOUND_KHR; exit 1; fi\n'
+                   'echo "OpenCL queue ready"\n')
+    exe.chmod(0o755)
+    monkeypatch.setattr(pv_engine, "_drop_ocl_vendors", False)
+    monkeypatch.setenv("OCL_ICD_VENDORS", "/missing")
+    monkeypatch.setenv("POCKETVINA_ENGINE", str(exe))
+    assert "OpenCL queue ready" in ok(invoke("setup", "gpu")).stdout
+    assert pv_engine.ocl_vendors_dropped()
+
+
 def test_version_and_usage_errors_exit_with_1():
     from pocketvina import __version__
 
@@ -734,7 +761,8 @@ def test_export(tmp_path, imported, monkeypatch):
     assert result.stdout.strip() == f"2 files written to {tmp_path / 'home' / 'poses'}"
     assert len(list((tmp_path / "home" / "poses" / PID).iterdir())) == 2
     pairs = Results(imported).pairs()
-    expected = sorted(f"{PID}-pocket{k}-{lig}_best.sdf" for lig, k in zip(pairs.ligand_id, pairs.best_pocket) if k > 0)
+    expected = sorted(f"{PID}-pocket{k}-{lig}_best.sdf"
+                      for lig, k in zip(pairs.ligand_id, pairs.best_pocket, strict=False) if k > 0)
     assert sorted(p.name for p in (out / PID).iterdir()) == expected and len(expected) == 2
     result = ok(invoke("export", "--results", imported, "--what", "all", "--format", "csv", "--out", tmp_path / "csv",
                        "--protein", PID))
@@ -835,10 +863,10 @@ def test_bench_gpu(tmp_path, example_dir, fake_engine_env, stubs, monkeypatch):
     finally:
         done.set()
         releaser.join()
-    assert "GPU: default (no nvidia-smi)" in result.stdout and "ligands_per_hour" in result.stdout
+    assert "GPU: OpenCL (auto)" in result.stdout and "ligands_per_hour" in result.stdout
     lines = result.stdout.splitlines()
     head = next(n for n, line in enumerate(lines) if line.split()[:1] == ["procs"])
-    table = [dict(zip(lines[head].split(), line.split())) for line in lines[head + 1:head + 3]]
+    table = [dict(zip(lines[head].split(), line.split(), strict=False)) for line in lines[head + 1:head + 3]]
     assert [r["procs"] for r in table] == ["1", "2"] and "None" not in result.stdout  # not sampled: "-"
     assert {r[c] for r in table for c in ("peak_vram_mib", "gpu_util_mean", "gpu_mem_used_max_mib")} == {"-"}
     df = pd.read_csv(out / cli.BENCH_CSV)

@@ -73,7 +73,7 @@ def top_hits(atlas, protein):
     """(the protein's rows best first, its rows of drugs, its Top hits): as the Atlas site's protein page lists them,
     the drugs whose highest-affinity pose is PoseBusters-valid (pb 0)."""
     raw = atlas._protein_json(protein)
-    rows = [dict(zip(raw["columns"], r)) for r in raw["rows"]]
+    rows = [dict(zip(raw["columns"], r, strict=False)) for r in raw["rows"]]
     drugs = [r for r in rows if not r["flags"] & NON_DRUG]
     return rows, drugs, [r for r in drugs if r["pb"] == 0]
 
@@ -104,7 +104,7 @@ def test_select_poses(atlas, atlas_dir, which, pocket, mode):
                                                                                                     r.mode)).mode))
         elif mode <= len(records[k]):
             want.append((k, mode))
-    assert list(zip(sel.poses["pocket"], sel.poses["mode"])) == want
+    assert list(zip(sel.poses["pocket"], sel.poses["mode"], strict=False)) == want
     for p in sel._poses:
         record = records[p.pocket][p.mode - 1]
         assert p.model == pdbqt.model(blocks[p.pocket], p.mode) and p.vina == pytest.approx(record.affinity)
@@ -141,8 +141,42 @@ def test_select_errors(atlas, monkeypatch):
         atlas.select(ABL1, "nosuchdrug")
     # a row whose pose file record has no output in any pocket
     monkeypatch.setattr("pocketvina.atlas.pose_records", lambda source, records, map=map: [([None] * 5, None)])
-    with pytest.raises(ValueError, match=f"ligand '{PAIR[1]}' has no docked pose in protein '{ABL1}'"):
+    match = rf"{ABL1}/{PAIR[1]}: Atlas mode data unavailable.*Pockets with mode data: none"
+    with pytest.raises(ValueError, match=match):
         atlas.select(*PAIR)
+
+
+@pytest.mark.parametrize("lose_best", [True, False])
+def test_select_partial_archive(atlas, atlas_dir, monkeypatch, caplog, lose_best):
+    row, blocks, _ = stored(atlas, atlas_dir, *PAIR)
+    best = row["pocket"]
+    other = next(k for k in blocks if k != best)
+    lost = best if lose_best else other
+    kept = other if lose_best else best
+    intact = atlas.select(*PAIR, pocket=kept, mode="all")
+    remaining = [blocks.get(k) if k != lost else None for k in range(1, 6)]
+    monkeypatch.setattr("pocketvina.atlas.pose_records", lambda *args: [(remaining, None)])
+
+    with pytest.raises(ValueError, match=rf"mode data unavailable for scored pockets: {lost}"):
+        atlas.select(*PAIR, pocket=lost)
+    if lose_best:
+        with pytest.raises(ValueError, match="mode data unavailable"):
+            atlas.select(*PAIR)
+    else:
+        assert atlas.select(*PAIR).best_pocket == best
+    assert atlas.select(*PAIR, pocket=kept, mode="all").poses.equals(intact.poses)
+    selected = atlas.select(*PAIR, pocket="all", mode="all")
+    assert selected.unavailable_pockets == (lost,)
+    assert selected.best_pocket == best
+    assert set(selected.poses.pocket) == set(blocks) - {lost}
+    assert len(selected.poses) == sum(len(pdbqt.parse_modes(b)) for k, b in blocks.items() if k != lost)
+    assert f"scored pockets: {lost}" in caplog.text
+    assert f"unavailable for pockets {lost}" in repr(selected)
+    each = atlas.select(*PAIR, pocket="all")
+    initial = workspace._initial(each, ABL1, list(blocks))
+    assert initial["pocket"] in each.docked_pockets
+    assert initial["view"] == ("modes" if lose_best else "best")
+    assert lost not in initial["show"]
 
 
 def test_select_summary(atlas):
@@ -283,7 +317,7 @@ def test_show_page_data(atlas, atlas_dir, tmp_path, monkeypatch, capsys):
     assert data["initial"] == {"protein": ABL1, "ligand": None, "view": "best", "pocket": None, "mode": None,
                                "allModes": False, "show": [1, 2, 3, 4, 5], "userShow": False, "tab": "top"}
     checks = atlas.meta["pb_checks"]
-    for item, row in zip(prot["rows"], hits):
+    for item, row in zip(prot["rows"], hits, strict=False):
         _, blocks, top = stored(atlas, atlas_dir, ABL1, row["pvl"])
         assert (item["lig"], item["rank"], item["vina"], item["pocket"], item["mode"]) == (
             row["cidx"], drugs.index(row) + 1, row["vina"], row["pocket"], row["mode"])
@@ -453,7 +487,7 @@ def test_show_chembl_strict_counts_salt_forms(atlas, atlas_dir, tmp_path, caplog
     page, before = made._page(EGFR, None)["proteins"][0], atlas._page(EGFR, None)["proteins"][0]
     rec = chembl_file(atlas_dir, f"proteins/{EGFR}.json.gz")["d"][PAIR[1]]
     moa_card = CHEMBL_URL.format(rec.get("mc") or rec["xp"][0])  # the record's mechanism, else the parent
-    for item, was in zip(page["rows"], before["rows"]):
+    for item, was in zip(page["rows"], before["rows"], strict=False):
         if item["lig"] == pair.row["cidx"]:
             first = item["topValues"][0]
             assert (first["text"], first["href"], first["strong"]) == ("MoA", moa_card, True) and "mut" not in first

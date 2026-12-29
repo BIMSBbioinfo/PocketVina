@@ -14,6 +14,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import click
@@ -99,6 +100,14 @@ def parse(argv):
 COMMANDS = documented_commands()
 
 
+def test_docs_dependencies_match_extra():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    requirements = (DOCS / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    standalone = {line.strip() for line in requirements if line.strip() and not line.startswith("#")}
+    assert standalone == {*project["optional-dependencies"]["docs"], "click"}
+    assert "click" in project["dependencies"]
+
+
 def test_docs_show_commands():
     pages = {page for page, _ in COMMANDS}
     assert {"quickstart.md", "installation.md", "hpc.md", "output-format.md", "posebusters.md"} <= pages
@@ -132,10 +141,6 @@ def test_python_examples_compile():
 
 
 def test_toml_examples_are_dock_options():
-    try:
-        import tomllib
-    except ImportError:  # Python < 3.11
-        tomllib = pytest.importorskip("tomli")
     names = {p.name for p in cli.dock.params}
     blocks = list(_blocks(("toml",)))
     assert blocks

@@ -8,11 +8,8 @@
 schema_version: 1
 
 context:
-  version: "0.4.9"  # = pocketvina.__version__ (tests/test_recipe.py checks it)
-  # oldest Python of the noarch package's host, run and test environments (CFEP-25; conda-forge's global pinning has
-  # one, this overrides it). pyproject.toml allows 3.9, but conda-forge has no Python 3.9 rdkit for the Boost the
-  # engine is built with (libboost-devel below; the last Python 3.9 rdkit, 2025.03, has Boost 1.86)
-  python_min: "3.10"
+  version: "0.5.0"  # = pocketvina.__version__ (tests/test_recipe.py checks it)
+  python_min: "3.12"
 
 recipe:
   name: pocketvina-split
@@ -108,18 +105,14 @@ outputs:
         - setuptools >=77
       run:
         - python >=${{ python_min }}
-        # pyproject.toml's dependencies; openbabel-wheel (PyPI) = openbabel here, duckdb = python-duckdb, and tomli
-        # (needed on Python < 3.11 only) for every Python, since a noarch package cannot depend on the Python version
         - numpy
-        - pandas <3
+        - pandas >=3.1.2
         - rdkit
         - openbabel
-        - pyarrow
+        - pyarrow >=23
         - python-duckdb
         - click
         - tqdm
-        - tomli
-        # PoseBusters and the viewers (pyproject.toml: molviewspec on Python >= 3.10, always the case here)
         - posebusters
         - py3dmol
         - molviewspec
@@ -133,7 +126,7 @@ outputs:
             - pocketvina
             - pocketvina.cli
             - pocketvina.pipeline
-          # pip's metadata names openbabel-wheel, which conda's openbabel provides under another name
+          # conda-forge's openbabel provides the module pip installs via openbabel-wheel.
           pip_check: false
           python_version: ${{ python_min }}.*
       - script:

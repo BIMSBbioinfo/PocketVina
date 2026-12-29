@@ -8,7 +8,8 @@ import sys
 import logging
 import numbers
 import subprocess
-from tqdm import tqdm
+import tempfile
+from pathlib import Path
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Optional, Sequence, Union
@@ -18,13 +19,12 @@ from rdkit import Chem
 from rdkit.Chem import AllChem
 from openbabel import pybel
 
-from . import engine, gpu, p2rank
+from . import engine, files_csv, gpu, p2rank
 from .ligands import METHODS as LIGAND_PREP_METHODS, prepare_ligands, read_smiles_file
 from .pdbqt import MAX_MODES, engine_output_name
 
 OUTPUT_FORMATS = ("files", "atlas")
-COMBINED_CSV_COLUMNS = ("protein", "molecule_name", "affinity (kcal/mol)", "dist from rmsd l.b.", "dist from rmsd u.b.",
-                        "mode", "pocket rank")
+COMBINED_CSV_COLUMNS = files_csv.COMBINED_CSV_COLUMNS
 HTVS_TOP_POCKETS = 5
 DEFAULT_BATCH_SIZE = 10  # ligands per batch folder (and engine call) of the "files" format
 # "atlas": ligands per engine call when neither ligands_per_call nor batch_size is set; the engine holds every ligand
@@ -481,7 +481,7 @@ class P2RankProcessor:
                 '-threads', str(self.config.threads),
                 '-vis_copy_proteins', str(self.config.vis_copy_proteins).lower(),
                 '-model', self.config.model,  # Ensure this model exists in your setup
-            ], check=True, capture_output=True, text=True)
+            ], check=True, capture_output=True, text=True, env=p2rank.launcher_env())
 
             # Handle prediction file
             input_filename = os.path.basename(pdb_file)
@@ -987,7 +987,7 @@ class PocketVinaGPU:
 
         # before anything is written: colliding ligand names would overwrite each other's files
         self._ligand_rows()
-        self._run_json_files = []
+        self._run_json_files = {}  # reserve each raw key before dispatch, including timed-out calls
         self._engine_cwd = engine.resolve_tmp_dir(self.config.tmp_dir)
         try:
 
@@ -1006,6 +1006,13 @@ class PocketVinaGPU:
             lig_batch_folders = self.split_files_into_batches(self.ligand_output_dir)
             lig_batch_folders = [(folder, number) for folder, number in lig_batch_folders
                                 if not folder.endswith('_out')]
+            # Reused batches can differ from the current SMILES list. Check the actual names
+            # before either an engine path or a displayed ligand identity can collide.
+            names = [name for folder, _ in lig_batch_folders for name in os.listdir(folder)
+                     if name.endswith(".pdbqt")]
+            displayed = {files_csv.FilesResultKey.ligand_name(name) for name in names}
+            if not all(displayed) or len(displayed) != len(names) or len({_engine_stem(n) for n in names}) != len(names):
+                raise ValueError("ligand names collide in existing batches")
 
             start_time = time.time()
             self.logger.info("Starting docking execution...")
@@ -1030,6 +1037,8 @@ class PocketVinaGPU:
                                 continue
 
                             self._process_protein_docking(protein_file, pockets, lig_batch_folders)
+                        except files_csv.OutputCollision:
+                            raise
                         except Exception as e:
                             self.logger.error(f"Error processing {protein_db}_{protein_id}: {e}")
                             continue
@@ -1052,6 +1061,8 @@ class PocketVinaGPU:
                         df.columns = df.columns.str.strip().str.lower()
                         pockets = df.to_dict('records')
                         self._process_protein_docking(pdbqt_path, pockets, lig_batch_folders)
+                    except files_csv.OutputCollision:
+                        raise
                     except Exception as e:
                         self.logger.error(f"Error processing {protein_path}: {e}")
                         continue
@@ -1190,6 +1201,8 @@ class PocketVinaGPU:
                             self.logger.error(f"Error in docking: engine exited with code {result.returncode} "
                                               f"({config_file}):\n{result.log_tail[-1500:]}")
                         self._record_outputs(before)
+                    except files_csv.OutputCollision:
+                        raise
                     except Exception as e:
                         self.logger.error(f"Error in docking: {e}")
         finally:
@@ -1204,74 +1217,59 @@ class PocketVinaGPU:
             return None
         return st.st_ino, st.st_size, st.st_mtime_ns
 
-    def _output_stats(self, protein_file: str, pocket: Dict, folder: str) -> Dict[str, Optional[tuple]]:
-        """``{JSON output path: stat or None}`` for every ligand in ``folder`` docked into ``pocket``."""
-        rank = int(pocket['rank'])
-        out_dir = f"{folder}_out"
+    def _output_stats(self, protein_file: str, pocket: Dict, folder: str):
+        """Keep the original batch identity even when the engine shortens the output name."""
+        rank = int(pocket["rank"])
         stats = {}
-        for name in sorted(f for f in os.listdir(folder) if f.endswith('.pdbqt')):
+        for name in sorted(f for f in os.listdir(folder) if f.endswith(".pdbqt")):
             out_name = engine_output_name(protein_file, rank, name)
-            path = os.path.join(out_dir, out_name[:-len(".pdbqt")] + ".json")
-            stats[path] = self._stat(path)
+            path = os.path.join(f"{folder}_out", out_name.removesuffix(".pdbqt") + ".json")
+            key = files_csv.FilesResultKey.from_batch(protein_file, rank, name)
+            if self._run_json_files is not None:
+                raw = Path(path).stem + "-results"
+                if raw in self._run_json_files:
+                    raise files_csv.OutputCollision(f"duplicate files result identity: {raw}")
+                self._run_json_files[raw] = None
+            stats[path] = self._stat(path), key
         return stats
 
-    def _record_outputs(self, before: Dict[str, Optional[tuple]]) -> None:
-        """Remember the JSON outputs one engine call wrote (merged by ``_process_results``); a file it did not
-        (re)write holds an older result and is left out."""
-        if self._run_json_files is None:
-            return
-        for path, old in before.items():
-            new = self._stat(path)
-            if new is not None and new != old:
-                self._run_json_files.append(path)
+    def _record_outputs(self, before) -> None:
+        """Only merge outputs written by this call, never old results from a reused directory."""
+        if self._run_json_files is not None:
+            for path, (old, key) in before.items():
+                new = self._stat(path)
+                if new is not None and new != old:
+                    self._run_json_files[Path(path).stem + "-results"] = (path, key)
 
     def _process_results(self) -> None:
-        """Process docking results"""
-        try:
-            output_json = os.path.join(self.ligand_output_dir, "combined_results.json")
-            output_csv = os.path.join(self.ligand_output_dir, "combined_results.csv")
+        """Check each output against its batch before publishing the combined files."""
+        root = Path(self.ligand_output_dir)
+        expected = None
+        combined = []
+        if self._run_json_files is None:
+            outputs = ((path, None) for path in sorted(root.glob("*_out/*.json")))
+        else:
+            expected = {}
+            outputs = (item for item in self._run_json_files.values() if item is not None)
+        for path, key in outputs:
+            name = Path(path).stem + "-results" if key is not None else None
+            try:
+                entry = files_csv.load_json(path, name)
+            except (FileNotFoundError, json.JSONDecodeError):
+                self.logger.warning(f"Skipping missing or invalid JSON file: {path}")
+                continue
+            if key is not None:
+                expected[name] = key
+            combined.append(entry)
 
-            # Initialize empty lists for combined data
-            combined_data = []
-
-            if self._run_json_files is not None:
-                # Only this run's outputs: other *_out folders may hold results of earlier runs
-                for file_path in dict.fromkeys(self._run_json_files):
-                    if not os.path.isfile(file_path):
-                        continue
-                    with open(file_path, 'r') as f:
-                        try:
-                            combined_data.append(json.load(f))
-                        except json.JSONDecodeError:
-                            self.logger.warning(f"Skipping invalid JSON file: {file_path}")
-            else:
-                # Process each batch output folder
-                for folder in os.listdir(self.ligand_output_dir):
-                    folder_path = os.path.join(self.ligand_output_dir, folder)
-
-                    if folder.endswith('_out') and os.path.isdir(folder_path):
-                        self.logger.info(f"Processing folder: {folder}")
-
-                        for file in os.listdir(folder_path):
-                            if file.endswith('.json'):
-                                file_path = os.path.join(folder_path, file)
-
-                                with open(file_path, 'r') as f:
-                                    try:
-                                        data = json.load(f)
-                                        combined_data.append(data)
-                                    except json.JSONDecodeError:
-                                        self.logger.warning(f"Skipping invalid JSON file: {file_path}")
-
-            # Save combined JSON
-            with open(output_json, 'w') as f:
-                json.dump(combined_data, f, indent=4)
-            self.logger.info(f"Combined JSON file created at: {output_json}")
-
-            # Convert to CSV
-            self.json_to_csv(output_json, output_csv)
-        except Exception as e:
-            self.logger.error(f"Error processing results: {e}")
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            table = Path(tmp) / "combined_results.csv"
+            raw = Path(tmp) / "combined_results.json"
+            files_csv.write_modes(table, combined, bool(self.config.database_path), expected)
+            with raw.open("w", encoding="utf-8") as file:
+                json.dump(combined, file, indent=4)
+            os.replace(raw, root / raw.name)
+            os.replace(table, root / table.name)
 
     def combine_json_files(self, base_dir: str, output_file: str) -> None:
         """
@@ -1293,12 +1291,10 @@ class PocketVinaGPU:
                     if file.endswith('.json'):
                         file_path = os.path.join(folder_path, file)
 
-                        with open(file_path, 'r') as f:
-                            try:
-                                data = json.load(f)
-                                combined_data.append(data)
-                            except json.JSONDecodeError:
-                                self.logger.warning(f"Skipping invalid JSON file: {file_path}")
+                        try:
+                            combined_data.append(files_csv.load_json(file_path))
+                        except json.JSONDecodeError:
+                            self.logger.warning(f"Skipping invalid JSON file: {file_path}")
 
         with open(output_file, 'w') as f:
             json.dump(combined_data, f, indent=4)
@@ -1306,93 +1302,9 @@ class PocketVinaGPU:
         self.logger.info(f"Combined JSON file created at: {output_file}")
 
     def json_to_csv(self, json_file: str, csv_file: str) -> None:
-        """
-        Converts a nested JSON file into a flattened CSV format.
-
-        Args:
-            json_file (str): Path to the input JSON file.
-            csv_file (str): Path to the output CSV file.
-        """
-        # Read the JSON data
-        with open(json_file, 'r') as f:
-            data = json.load(f)
-
-        # Prepare the CSV rows
-        csv_rows = []
-        for entry in tqdm(data):
-            for complex_name, results in entry.items():
-                for result in results:
-                    # Add the complex name to each row
-                    row = {
-                        "complex": complex_name,
-                        **result  # Merge the rest of the result fields
-                    }
-                    csv_rows.append(row)
-
-        # Extract headers from the keys of the first row
-        if not csv_rows:
-            # still replace the file: a combined_results.csv left by an earlier run would pass for this run's
-            self.logger.warning("No data to convert to CSV")
-            with open(csv_file, 'w', newline='') as f:
-                csv.writer(f).writerow(COMBINED_CSV_COLUMNS)
-            return
-
-        headers = csv_rows[0].keys()
-
-        # Write to CSV
-        with open(csv_file, 'w', newline='') as f:
-            writer = csv.DictWriter(f, fieldnames=headers)
-            writer.writeheader()  # Write the header row
-            writer.writerows(csv_rows)  # Write all rows
-
-        self.logger.info(f"CSV file created at: {csv_file}")
-        self.split_complex_column(csv_file, csv_file)
+        """Convert legacy combined JSON without guessing ambiguous ligand boundaries."""
+        files_csv.convert_legacy(json_file, csv_file, bool(self.config.database_path))
 
     def split_complex_column(self, input_csv: str, output_csv: str) -> None:
-        """Split the complex column into protein and molecule_name columns"""
-        try:
-            df = pd.read_csv(input_csv)
-
-            # Handle cases where complex might be numeric or NaN
-            df['complex'] = df['complex'].fillna('').astype(str)
-
-            def split_complex(x):
-                try:
-                    # Remove '_cleaned_out' and '-results' if present
-                    x = x.replace('_cleaned_out', '').replace('-results', '')
-
-                    # Find the last occurrence of 'pocket' in the string
-                    import re
-                    pocket_match = re.search(r'(.*pocket\d+)-(.*)', x)
-                    if pocket_match:
-                        protein = pocket_match.group(1)  # Everything up to and including pocketX
-                        molecule = pocket_match.group(2)  # Everything after the hyphen
-
-                        # Remove '_filtered-pocket*' part from protein
-                        protein = re.sub(r'_filtered-pocket\d+', '', protein)
-
-                        return [protein, molecule]
-                    return ['', x]
-                except:
-                    return ['', x]
-
-            # Apply the split function
-            split_results = df['complex'].apply(split_complex)
-            df['protein'] = split_results.str[0]
-            df['molecule_name'] = split_results.str[1]
-
-            # Reorder columns
-            columns = ['protein', 'molecule_name']
-            for col in df.columns:
-                if col not in ['protein', 'molecule_name', 'complex']:
-                    columns.append(col)
-
-            df = df[columns]
-
-            # Save the modified DataFrame to a new CSV file
-            df.to_csv(output_csv, index=False)
-
-            self.logger.info(f"Modified CSV file saved at: {output_csv}")
-        except Exception as e:
-            self.logger.error(f"Error splitting complex column: {e}")
-
+        """Split a legacy complex column without inferring numeric or missing identifiers."""
+        files_csv.convert_legacy(input_csv, output_csv, bool(self.config.database_path), from_csv=True)

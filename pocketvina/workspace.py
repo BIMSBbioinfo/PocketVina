@@ -191,7 +191,7 @@ def _initial(sel: Optional[Selection], pid: str, docked: List[int]) -> dict:
         return {"protein": pid, "ligand": None, "view": "best", "pocket": None, "mode": None, "allModes": False,
                 "show": list(docked), "userShow": False, "tab": "top"}
     poses = sel.poses
-    if sel.pocket is None and sel.mode == 1 or sel.pocket == "all" and sel.mode == 1:
+    if sel.mode == 1 and sel.pocket in (None, "all") and sel.best_pocket in sel.docked_pockets:
         view, k, m = "best", sel.best_pocket, sel.best_mode
     else:
         at_best = poses[poses["pocket"] == sel.best_pocket]

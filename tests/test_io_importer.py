@@ -189,7 +189,7 @@ def test_pockets_and_protein(imported, real_run):
     assert list(pockets["pocket"]) == list(range(1, real_run.n_pockets + 1))
     with open(real_run.pockets_csv, newline="") as f:
         source = [{k.strip(): v.strip() for k, v in r.items()} for r in csv.DictReader(f, skipinitialspace=True)]
-    for row, src in zip(pockets.itertuples(), source):
+    for row, src in zip(pockets.itertuples(), source, strict=False):
         assert row.name == src["name"] and row.residue_ids == src["residue_ids"]
         for col in ("score", "probability", "center_x", "center_y", "center_z"):
             assert getattr(row, col) == np.float32(src[col])

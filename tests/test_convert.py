@@ -43,7 +43,7 @@ def _atoms(model: bytes) -> list:
 
 
 def _close(a, b) -> bool:
-    return all(abs(p - q) <= TOL for p, q in zip(a, b))
+    return all(abs(p - q) <= TOL for p, q in zip(a, b, strict=False))
 
 
 def _xyz(mol, idx):
@@ -288,7 +288,7 @@ def test_clashing_pose_is_rejected(generated):
     heavy = [i for i, ln in enumerate(lines) if ln.startswith("ATOM") and ln.split()[-1] not in ("H", "HD")]
     xyz = {i: (float(lines[i][30:38]), float(lines[i][38:46]), float(lines[i][46:54])) for i in heavy}
     first = heavy[0]
-    far = max(heavy, key=lambda i: sum((p - q) ** 2 for p, q in zip(xyz[i], xyz[first])))
+    far = max(heavy, key=lambda i: sum((p - q) ** 2 for p, q in zip(xyz[i], xyz[first], strict=False)))
     x, y, z = xyz[first]
     lines[far] = f"{lines[far][:30]}{x + 1.0:8.3f}{y:8.3f}{z:8.3f}{lines[far][54:]}"
     assert pose_to_sdf("".join(lines), GENERATED["nitro"][0]) == (None, "convert_failed")

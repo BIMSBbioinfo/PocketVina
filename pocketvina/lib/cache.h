@@ -28,24 +28,7 @@
 #include "grid.h"
 #include "model.h"
 
-//OpenCL Related
 #include "commonMacros.h"
-//#define MAX_NUM_OF_M_DATA_DIM0 99
-//#define MAX_NUM_OF_M_DATA_DIM1 99
-//#define MAX_NUM_OF_M_DATA_DIM2 99
-//#define MAX_NUM_OF_M_DATA MAX_NUM_OF_M_DATA_DIM0*MAX_NUM_OF_M_DATA_DIM1*MAX_NUM_OF_M_DATA_DIM2
-//#define MAX_M_DATA_MI 16
-//#define MAX_M_DATA_MJ 16
-//#define MAX_M_DATA_MK 16
-//#define MAX_NUM_OF_EVERY_M_DATA_ELEMENT 512
-//#define MAX_NUM_OF_TOTAL_M_DATA MAX_M_DATA_MI*MAX_M_DATA_MJ*MAX_M_DATA_MK*MAX_NUM_OF_EVERY_M_DATA_ELEMENT
-
-//struct AtomConstant_gpu {
-//	cl_mem atom_types;
-//	cl_mem atom_coords;
-//};
-//#define MAX_NUM_OF_M_DATA 99
-//end OpenCL Related
 
 struct cache_mismatch {};                   
 struct rigid_mismatch : public cache_mismatch {};     //继承cache_mismatch结构体
@@ -78,7 +61,6 @@ struct cache : public igrid {
 	函数声明
 	*/
 	void populate(const model& m, const precalculate& p, const szv& atom_types_needed, bool display_progress = true);
-	void populate_cl(const model& m, const precalculate& p, const szv& atom_types_needed, bool display_progress = true);
 	bool m_data_check(const szv_grid ig)const;
 public:
 	std::string scoring_function_version;        //字符串

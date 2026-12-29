@@ -26,7 +26,7 @@ PACKAGE_DIR = REPO_ROOT / "pocketvina"
 ENGINE = PACKAGE_DIR / "PocketVina-GPU"
 TRIPWIRES = ("gcc", "g++", "cc", "c++", "make", "cmake", "wget", "curl", "conda", "mamba", "apt-get", "sudo", "git")
 BUILD_TIMEOUT_S = 300
-VERSION = "0.4.9"
+VERSION = "0.5.0"
 KERNELS = sorted(p.name for p in (PACKAGE_DIR / "OpenCL" / "src" / "kernels").glob("*.cl"))
 MAKE_VARS = ("BOOST_ROOT", "BOOST_LIB_PATH", "OPENCL_ROOT", "OPENCL_LIB_PATH", "PREFIX", "DESTDIR", "CXX", "CXXFLAGS",
              "LDFLAGS", "MAKEFLAGS", "MFLAGS")
@@ -148,8 +148,12 @@ def test_wheel_contents(tmp_path):
     src = _copy_checkout(tmp_path / "src")
     before = _files(src)
     whl = _build(tmp_path, src, "build_wheel")
-    plat = ELF_PLATFORMS.get(ENGINE.read_bytes()[18:20], sysconfig.get_platform().replace("-", "_").replace(".", "_"))
-    assert whl.name == f"pocketvina-{VERSION}-py3-none-{plat}.whl"  # x86_64 for the binary in git
+    header = ENGINE.read_bytes()[:20]
+    if header.startswith(b"\xcf\xfa\xed\xfe"):
+        assert re.fullmatch(rf"pocketvina-{re.escape(VERSION)}-py3-none-macosx_\d+_0_arm64\.whl", whl.name)
+    else:
+        plat = ELF_PLATFORMS.get(header[18:20], sysconfig.get_platform().replace("-", "_").replace(".", "_"))
+        assert whl.name == f"pocketvina-{VERSION}-py3-none-{plat}.whl"
     with zipfile.ZipFile(whl) as z:
         names = set(z.namelist())
         info = {i.filename: i for i in z.infolist()}
@@ -170,11 +174,11 @@ def test_wheel_contents(tmp_path):
     assert VIEWER_FILES <= names and not any("viewer/upstream" in n for n in names)
     assert z_bytes(whl, "pocketvina/viewer/molstar-pv-5.13.1/molstar-pv.js") == (
         PACKAGE_DIR / "viewer" / "molstar-pv-5.13.1" / "molstar-pv.js").read_bytes()
-    for unwanted in (".bin", "boost_1_77_0", "p2rank_2.5", "QuickVina2", "pocketvina/lib/", "pocketvina/main/",
-                     "Makefile", "wrapcl.cpp", "tests/", "example/"):
+    for unwanted in (".bin", "boost_1_", ".boost-build-", "p2rank_2.5", "QuickVina2", "pocketvina/lib/",
+                     "pocketvina/main/", "Makefile", "wrapcl.cpp", "tests/", "example/"):
         assert not any(unwanted in n for n in names), unwanted
     assert "[console_scripts]\npocketvina = pocketvina.cli:main" in entry_points
-    assert f"Version: {VERSION}" in meta and "Requires-Python: >=3.9" in meta
+    assert f"Version: {VERSION}" in meta and "Requires-Python: >=3.12" in meta
     # the licences (PEP 639): the expression, and each text in .dist-info/licenses/ under its path in the source
     assert f"License-Expression: {LICENSE_EXPRESSION}" in meta.splitlines()
     assert {line.split(": ", 1)[1] for line in meta.splitlines() if line.startswith("License-File: ")} == set(
@@ -182,31 +186,51 @@ def test_wheel_contents(tmp_path):
     for name in LICENSE_FILES:
         assert z_bytes(whl, f"pocketvina-{VERSION}.dist-info/licenses/{name}") == (REPO_ROOT / name).read_bytes()
     requires = {line.split(": ", 1)[1] for line in meta.splitlines() if line.startswith("Requires-Dist: ")}
-    assert {"numpy", "pandas<3", "rdkit", "openbabel-wheel", "pyarrow", "duckdb", "click", "tqdm"} <= requires
-    assert 'tomli; python_version < "3.11"' in requires
-    # PoseBusters and the viewers are dependencies since 0.2; the bust and viz extras are empty (old commands work)
-    assert {"posebusters", "py3Dmol", 'molviewspec; python_version >= "3.10"'} <= requires
+    assert {"numpy", "pandas>=3.1.2", "rdkit", "openbabel-wheel", "pyarrow>=23",
+            "duckdb", "click", "tqdm"} <= requires
+    assert "openbabel" not in requires
+    assert not any(r.startswith("tomli") for r in requires)
+    assert {"posebusters", "py3Dmol", "molviewspec"} <= requires
     assert not any(r.endswith(('extra == "bust"', 'extra == "viz"')) for r in requires)
-    # Meeko's PyPI package declares no dependencies: the extra brings what importing it needs, and a Meeko that
-    # imports on Python 3.9 (0.8 does not)
-    assert {f'{dist}; extra == "meeko"' for dist in ("scipy", "gemmi")} <= requires
-    assert {'meeko; python_version >= "3.10" and extra == "meeko"',
-            'meeko<0.8; python_version < "3.10" and extra == "meeko"'} <= requires
+    assert {f'{dist}; extra == "meeko"' for dist in ("meeko", "scipy", "gemmi")} <= requires
     extras = {line.split(": ", 1)[1] for line in meta.splitlines() if line.startswith("Provides-Extra: ")}
-    assert extras == {"bust", "viz", "meeko", "app", "dev", "docs"}
+    assert extras == {"bust", "viz", "meeko", "app", "dev", "docs", "mac", "nvidia", "amd"}
+    from packaging.requirements import Requirement
+
+    java, = [Requirement(r) for r in requires if r.startswith("jdk4py")]
+    assert "21.0.13.1" in java.specifier and "26" not in java.specifier
+    for system, cpu in (("darwin", "arm64"), ("linux", "x86_64")):
+        markers = {"sys_platform": system, "platform_machine": cpu, "python_version": "3.10"}
+        for extra in ("", "mac", "nvidia", "amd"):
+            assert java.marker.evaluate(dict(markers, extra=extra))
+            assert not java.marker.evaluate(dict(markers, extra=extra, python_version="3.9"))
+        assert not java.marker.evaluate(dict(markers, platform_machine="unsupported"))
     # the source tree gets only build artefacts (in-tree builds write build/ and *.egg-info, as pip does)
     added = {f for f in _files(src) - before if not f.startswith(("build/", "pocketvina.egg-info/"))}
     assert added == set() and _files(src) >= before
 
 
+def _arm64_macho(major):
+    """A thin Mach-O header with a UUID command followed by LC_BUILD_VERSION for macOS."""
+    header = [0xFEEDFACF, 0x0100000C, 0, 2, 2, 48, 0, 0]
+    commands = [0x1B, 24, 0, 0, 0, 0, 0x32, 24, 1, major << 16, 0, 0]
+    return b"".join(v.to_bytes(4, "little") for v in header + commands)
+
+
 @pytest.mark.parametrize("engine, plat", [
     (b"", "any"),  # no binary: a pure wheel (engine from conda or $POCKETVINA_ENGINE)
     (_elf_header(183), "linux_aarch64"),
+    (_arm64_macho(14), "macosx_14_0_arm64"),
     (b"#!/bin/sh\necho not ELF\n", sysconfig.get_platform().replace("-", "_").replace(".", "_")),
-], ids=["no-engine", "aarch64", "not-elf"])
+], ids=["no-engine", "aarch64", "apple-silicon", "not-elf"])
 def test_wheel_tag_follows_the_engine(tmp_path, engine, plat):
     _needs_setuptools_77()
-    whl = _build(tmp_path, _copy_checkout(tmp_path / "src", engine=engine), "build_wheel")
+    src = _copy_checkout(tmp_path / "src", engine=engine)
+    if sys.platform == "darwin" and engine.startswith(b"\x7fELF"):
+        with pytest.raises(AssertionError, match="This checkout contains a Linux engine"):
+            _build(tmp_path, src, "build_wheel")
+        return
+    whl = _build(tmp_path, src, "build_wheel")
     assert whl.name == f"pocketvina-{VERSION}-py3-none-{plat}.whl"
     with zipfile.ZipFile(whl) as z:
         assert ("pocketvina/PocketVina-GPU" in z.namelist()) == bool(engine)
@@ -279,6 +303,8 @@ def test_engine_sources_build_with_a_current_boost():
 
 def _make(*args, cwd=PACKAGE_DIR, env_extra=None, check=True) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if k not in MAKE_VARS}
+    # The CUDA and conda fixtures model Linux. The Mac build test overrides this on the make command line.
+    env["UNAME_S"] = "Linux"
     env.update(env_extra or {})
     return subprocess.run(["make", "--no-print-directory", "-C", str(cwd), *args], env=env, capture_output=True,
                           text=True, timeout=60, check=check)
@@ -320,6 +346,19 @@ def test_makefile_defaults_build_as_before(tmp_path):
     # the names before v0.2, on the command line as the README had them
     old = _make("-n", "out", f"BOOST_LIB_PATH={boost}", "OPENCL_LIB_PATH=/opt/cuda").stdout
     assert f"{boost}/libs/thread/src/pthread/once.cpp" in old and "-I/opt/cuda/include" in old
+
+
+@needs_make
+def test_native_wheel_builds(tmp_path):
+    root = _boost_source_tree(tmp_path / "boost")
+    args = ("-n", "out", f"BOOST_ROOT={root}", "STATIC_BOOST=1")
+    mac = _make(*args, "UNAME_S=Darwin").stdout
+    assert mac.startswith("clang++ ") and "-std=c++17" in mac
+    assert "-framework OpenCL" in mac and "-DOPENCL_1_2" in mac and "-DAPPLE_PLATFORM" in mac
+    assert not any(flag in mac for flag in ("cuda", "-lOpenCL", "-lstdc++", "-lc++", "-lboost", "rpath", "thread.cpp"))
+    assert all(f"{root}/lib/libboost_{lib}.a" in mac for lib in ("thread", "program_options", "filesystem"))
+    linux = _make(*args, "UNAME_S=Linux").stdout
+    assert "-DOPENCL_LINUX_GPU" in linux and "-lOpenCL" in linux and "-framework" not in linux
 
 
 @needs_make

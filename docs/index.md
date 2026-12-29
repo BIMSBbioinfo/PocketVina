@@ -11,16 +11,18 @@
   <a href="https://colab.research.google.com/github/BIMSBbioinfo/PocketVina/blob/main/notebooks/quickstart_colab.ipynb"><img src="https://img.shields.io/badge/Google_Colab-Tutorial-F9AB00?style-for-the-badge&logo=googlecolab"/></a>
   <a href="https://colab.research.google.com/github/BIMSBbioinfo/PocketVina/blob/main/notebooks/atlas_colab.ipynb"><img src="https://img.shields.io/badge/Google_Colab-Atlas-F9AB00?style-for-the-badge&logo=googlecolab"/></a>
   <a href="https://zenodo.org/records/15733460"><img src="https://img.shields.io/badge/Zenodo-Dataset & Raw Results-1682D4?style-for-the-badge&logo=zenodo"/></a>
-  <a href="https://isocpp.org/"><img src="https://img.shields.io/badge/C++-11.4.0-00599C?style-for-the-badge&logo=cplusplus"/></a>
-  <a href="https://gcc.gnu.org/"><img src="https://img.shields.io/badge/C-11.4.0-3C2179?style-for-the-badge&logo=c"/></a>
-  <a href="https://adoptium.net/"><img src="https://img.shields.io/badge/Java-17--25-007396?style-for-the-badge&logo=openjdk"/></a>
-  <a href="https://www.python.org/downloads/release/"><img src="https://img.shields.io/badge/Python-3.9+-3776AB?style-for-the-badge&logo=python"/></a>
-  <a href="https://developer.nvidia.com/cuda-toolkit"><img src="https://img.shields.io/badge/CUDA-11.5+-76B900?style-for-the-badge&logo=nvidia"/></a>
-  <a href="https://www.khronos.org/opencl/"><img src="https://img.shields.io/badge/OpenCL-3.0-4FC08D?style-for-the-badge&logo=opencl"/></a>
-  <a href="https://github.com/BIMSBbioinfo/PocketVina/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style-for-the-badge&logo=legal"/></a>
+  <a href="https://adoptium.net/"><img src="https://img.shields.io/badge/Java-17--25-007396?logo=openjdk" alt="Java 17–25"/></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.12+-3776AB?logo=python" alt="Python 3.12+"/></a>
+  <a href="https://www.khronos.org/opencl/"><img src="https://img.shields.io/badge/OpenCL-1.2%20%7C%203.0-4FC08D?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ3aGl0ZSIgc3Ryb2tlLXdpZHRoPSIxLjUiPjxyZWN0IHg9IjMiIHk9IjMiIHdpZHRoPSIxMCIgaGVpZ2h0PSIxMCIgcng9IjEuNSIvPjxwYXRoIGQ9Ik02IDB2M200LTN2M002IDEzdjNtNC0zdjNNMCA2aDNtLTMgNGgzbTEwLTRoM20tMyA0aDMiLz48cGF0aCBzdHJva2Utd2lkdGg9IjIiIGQ9Ik01LjUgNi41aDJtMSAwaDJtLTUgM2gybTEgMGgyIi8%2BPC9zdmc%2B" alt="OpenCL 1.2 and 3.0"/></a>
+  <a href="https://github.com/BIMSBbioinfo/PocketVina/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ3aGl0ZSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBzdHJva2Utd2lkdGg9IjEuNSIgZD0iTTggMXYxMy41TTQuNSAxNC41aDdNMiAzLjVoMTIiLz48cGF0aCBkPSJNLjUgOS41bDMtNiAzIDZtMyAwIDMtNiAzIDYiLz48cGF0aCBmaWxsPSJ3aGl0ZSIgZD0iTS41IDkuNWEzLjI1IDMuMjUgMCAwIDAgNiAwem05IDBhMy4yNSAzLjI1IDAgMCAwIDYgMHoiLz48L3N2Zz4=" alt="MIT License"/></a>
 </p>
 
-PocketVina docks small molecules into proteins on an NVIDIA GPU. It finds the pockets of each protein with
+<p align="center">
+  <a style="display:inline-block" href="installation.html#linux-with-nvidia-or-amd"><img src="https://img.shields.io/badge/Linux_x86__64-%E2%80%8B-507600?logo=linux&logoColor=white#svgView(viewBox(0,0,105,20))" width="105" height="20" alt="Linux x86_64"/><img src="https://img.shields.io/badge/NVIDIA-507600?logo=nvidia&logoColor=white#svgView(viewBox(3,0,66,20))" width="66" height="20" alt="NVIDIA"/></a>
+  <a href="installation.html#macbook-and-other-apple-silicon-macs"><img src="https://img.shields.io/badge/macOS_14+-Apple_silicon-303238?logo=apple&logoColor=white" alt="macOS 14+ on Apple silicon"/></a>
+</p>
+
+PocketVina docks small molecules into proteins on the GPU using OpenCL. It finds the pockets of each protein with
 [P2Rank](https://github.com/rdk/p2rank) and docks every ligand into several pockets. You get the highest-affinity pose
 of each protein and ligand, a 3D view of the results and optional PoseBusters checks.
 
@@ -28,13 +30,29 @@ of each protein and ligand, a 3D view of the results and optional PoseBusters ch
 :file: _static/pocketvina_figure.svg
 ```
 
-To get started, follow the [installation](installation.md) and the [quick start](quickstart.md). Without a local GPU, you can run the quick start
+## Install with pip
+
+```bash
+pip install pocketvina
+```
+
+From 0.5.0, PocketVina selects the GPU automatically on Linux x86_64 and Apple silicon Macs (macOS 14+).
+Run `pocketvina setup gpu` to check your device.
+See the [installation guide](installation.md) for requirements and the [quick start](quickstart.md) for examples.
+Without a local GPU, you can run the quick start
 in the
 [Colab notebook](https://colab.research.google.com/github/BIMSBbioinfo/PocketVina/blob/main/notebooks/quickstart_colab.ipynb)
 on a free GPU. The [PocketVina Atlas](atlas.md) is a database of docking results of drugs against the human
 proteome, computed with PocketVina; you can search it from Python, no GPU needed. To cite PocketVina and the tools
-it builds on, see [Citing and acknowledgements](citing.md). If a protein you expected is missing, or something looks
-wrong, tell us in the [feedback form](https://forms.gle/e3ovm1N9jzoCRU576).
+it builds on, see [Citing and acknowledgements](citing.md).
+
+## Contributing
+
+The [changelog](changelog.md) lists what changed in each release and who contributed.
+To submit a fix, test or documentation change, see the
+[contributing guide](https://github.com/BIMSBbioinfo/PocketVina/blob/main/CONTRIBUTING.md).
+If a protein is missing or a result looks wrong, let us know through the
+[feedback form](https://forms.gle/e3ovm1N9jzoCRU576).
 
 ```{toctree}
 :maxdepth: 2

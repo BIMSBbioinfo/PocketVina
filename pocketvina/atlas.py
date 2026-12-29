@@ -346,13 +346,13 @@ class _Drugs:
         annotated = annotated.rename(columns={"parent_smiles": "parent_smiles_annotated"})
         entries = entries.merge(annotated, on="catalog_id", how="left")
         entries["landing"] = [self._landing(p, d, q) for p, d, q in
-                              zip(entries["pvl_id"], entries["docked_as"], entries["parent_pvl_id"])]
+                              zip(entries["pvl_id"], entries["docked_as"], entries["parent_pvl_id"], strict=False)]
         self.entries = entries.set_index("catalog_id", drop=False)
         self._text: Dict[str, List[_Match]] = defaultdict(list)  # identifier (case-folded) -> matches
         self._smiles: Dict[str, List[_Match]] = defaultdict(list)  # SMILES as written -> matches
         self._blocks: Dict[str, List[_Match]] = defaultdict(list)  # first block of an InChIKey -> matches
         self._canonical: Optional[Dict[str, List[_Match]]] = None
-        for pvl, name in zip(self.pages["pvl_id"], self.pages["name"]):
+        for pvl, name in zip(self.pages["pvl_id"], self.pages["name"], strict=False):
             self._add(0, pvl, pvl, field="PVL ID")
             self._add(1, name, pvl, field="page name")
         chembl: Dict[str, List[Tuple[bool, Optional[str]]]] = defaultdict(list)
@@ -597,6 +597,9 @@ class Atlas:
         public release. Files read over HTTP are kept in ``~/.cache/pocketvina/atlas/<release>/``.
     """
 
+    # Older pickles lack this field. The first increment stores the count on the instance.
+    _chembl_refresh_attempts = 0
+
     def __init__(self, source=None):
         location = source if source is not None else (os.environ.get("POCKETVINA_ATLAS") or ATLAS_URL)
         self.source = Source(location)
@@ -615,7 +618,7 @@ class Atlas:
         self._sas_files: Optional[Dict[str, list]] = None  # sas/MANIFEST.json, read on first use
         self._chembl_files: Optional[Dict[str, list]] = None  # chembl_any/MANIFEST.json, read on first use
         self._chembl_strict: Optional[dict] = None  # chembl_any/strict.json.gz, read on first use
-        self._checked: set = set()  # sas/ and chembl_any/ listings checked with the server (_check_listing)
+        self._checked: set = set()  # initial conditional checks
         self._fetched_again: set = set()  # sas/ and chembl_any/ listings fetched again (_fetch_listing_again)
 
     def _read_meta(self) -> dict:
@@ -679,11 +682,9 @@ class Atlas:
         """HGNC ID -> UniProt accessions, from tables/proteins.parquet (the only file of the release that has HGNC
         IDs; a protein can have several, "HGNC:1;HGNC:2"); read on the first HGNC query."""
         if self._hgnc is None:
-            import pyarrow.parquet as pq
-
-            table = pq.read_table(self.source.file("tables/proteins.parquet"), columns=["uniprot", "hgnc"])
+            table = self.source.parquet("tables/proteins.parquet", columns=["uniprot", "hgnc"])
             hgnc: Dict[str, List[str]] = defaultdict(list)
-            for u, h in zip(table.column("uniprot").to_pylist(), table.column("hgnc").to_pylist()):
+            for u, h in zip(table.column("uniprot").to_pylist(), table.column("hgnc").to_pylist(), strict=False):
                 for one in _split(h, ";"):
                     hgnc[one.upper()].append(str(u))
             self._hgnc = dict(hgnc)
@@ -845,10 +846,8 @@ class Atlas:
     def _drug_index(self) -> _Drugs:
         """The drug identifiers of the release (read once per Atlas: three small tables of ``tables/``)."""
         if self._drugs is None:
-            import pyarrow.parquet as pq
-
             def read(name: str, columns: List[str]) -> pd.DataFrame:
-                return pq.read_table(self.source.file(f"tables/{name}.parquet"), columns=columns).to_pandas()
+                return self.source.parquet(f"tables/{name}.parquet", columns=columns).to_pandas()
 
             self._drugs = _Drugs(read("compound_entries", _Drugs.ENTRY_COLUMNS),
                                  read("compound_entries_annotated", _Drugs.ANNOTATED_COLUMNS),
@@ -905,12 +904,11 @@ class Atlas:
         """PVL ID -> drug name, from tables/compounds.parquet (200 KB) or from the drug identifiers if those are
         loaded already."""
         if self._drugs is not None:
-            return dict(zip(self._drugs.pages["pvl_id"], self._drugs.pages["name"]))
+            return dict(zip(self._drugs.pages["pvl_id"], self._drugs.pages["name"], strict=False))
         if self._page_names is None:
-            import pyarrow.parquet as pq
-
-            table = pq.read_table(self.source.file("tables/compounds.parquet"), columns=["pvl_id", "name"])
-            self._page_names = dict(zip(table.column("pvl_id").to_pylist(), table.column("name").to_pylist()))
+            table = self.source.parquet("tables/compounds.parquet", columns=["pvl_id", "name"])
+            self._page_names = dict(zip(table.column("pvl_id").to_pylist(),
+                                        table.column("name").to_pylist(), strict=False))
         return self._page_names
 
     # --- scores ----------------------------------------------------------------------------------------------------
@@ -1023,11 +1021,10 @@ class Atlas:
 
     def _sas_listing(self) -> dict:
         """sas/MANIFEST.json, {"<U>.json.gz": [sha256, bytes]}, read once (over HTTP checked with the server first:
-        ``_check_listing``); {} when the release has no sas/."""
+        ``_read_listing``); {} when the release has no sas/."""
         if self._sas_files is None:
-            self._check_listing(SAS_MANIFEST)
             try:
-                listed = self.source.json(SAS_MANIFEST)
+                listed = self._read_listing(SAS_MANIFEST)
             except FileNotFoundError:
                 listed = {}
             self._sas_files = listed if isinstance(listed, dict) else {}
@@ -1050,6 +1047,7 @@ class Atlas:
             logger.warning('%s: the page is shown without the "ChEMBL Complete" values, which cannot be read: %s',
                            uniprot, e)
             return None, {"pvl": {}, "xo": {}}
+        attempts = self._chembl_refresh_attempts
         try:
             records = self._chembl_json(f"proteins/{uniprot}.json.gz")
             if records is not None:
@@ -1060,16 +1058,17 @@ class Atlas:
             records = None
         else:
             records = records if records is not None else {"d": {}}
-        return records, self._strict_links()
+        # Both files share one listing. If refreshing it failed for the protein,
+        # still read usable strict links without retrying the same refresh.
+        return records, self._strict_links(refresh_listing=self._chembl_refresh_attempts == attempts)
 
     def _chembl_listing(self) -> dict:
         """chembl_any/MANIFEST.json, {"<path in chembl_any/>": [sha256, bytes]}, read once (over HTTP checked with the
-        server first: ``_check_listing``); {} when the release has no chembl_any/. ValueError if it is not such a
+        server first: ``_read_listing``); {} when the release has no chembl_any/. ValueError if it is not such a
         listing (then it is read again next time)."""
         if self._chembl_files is None:
-            self._check_listing(CHEMBL_MANIFEST)
             try:
-                listed = self.source.json(CHEMBL_MANIFEST)
+                listed = self._read_listing(CHEMBL_MANIFEST)
             except FileNotFoundError:
                 listed = {}
             if not isinstance(listed, dict):
@@ -1077,7 +1076,7 @@ class Atlas:
             self._chembl_files = listed
         return self._chembl_files
 
-    def _chembl_json(self, rel: str):
+    def _chembl_json(self, rel: str, refresh_listing: bool = True):
         """A file of chembl_any/ (``rel``: its path there, e.g. "strict.json.gz"), checked against
         chembl_any/MANIFEST.json and parsed; None if the listing does not have it."""
         entry = self._chembl_listing().get(rel)
@@ -1088,30 +1087,31 @@ class Atlas:
         try:
             path = self.source.file(f"{CHEMBL_DIR}/{rel}", size=entry[1], sha256=entry[0])
         except ValueError:  # not the file the listing says: the listing in the cache may be older than the file
-            if not self._fetch_listing_again(CHEMBL_MANIFEST, conditional=False):
+            if not refresh_listing or not self._fetch_listing_again(CHEMBL_MANIFEST, conditional=False):
                 raise
             return self._chembl_json(rel)
         with open(path, "rb") as f:
             data = f.read()
         return json.loads(gzip.decompress(data) if data[:2] == b"\x1f\x8b" else data)
 
-    def _check_listing(self, listing: str) -> None:
-        """Over HTTP, once per Atlas, before a listing (SAS_MANIFEST or CHEMBL_MANIFEST) is first read: its copy in the
-        cache checked with the server, as the site may have made its folder again since the cache got it (a
-        conditional request, ``Source._fetch_again``: HTTP 304 when the copy is the server's, else the server's listing
-        replaces it). So a page has the site's SAS points and ChEMBL values, not older ones the cache still has.
-        Without an answer (no network, a server error, an answer that is not a listing) the copy in the cache is read
-        as it is (an info line in the log); a later Atlas asks again."""
-        if self.source.url is None or listing in self._checked:
-            return
-        self._checked.add(listing)
+    def _read_listing(self, listing: str) -> dict:
+        """Check a remote listing once. Fall back only to a usable copy on disk."""
+        if self.source.url is None:
+            return self.source.json(listing)
+        if listing in self._checked:
+            return self.source._cached_listing(listing)
         try:
-            self.source._fetch_again(listing)
-        except FileNotFoundError:  # the release has no such folder
-            pass
+            fresh = self.source._fetch_again(listing)
+        except FileNotFoundError:  # an optional folder may be absent
+            fresh = None
         except (OSError, ValueError) as e:
-            logger.info("%s cannot be checked with the server now (the copy in the cache, if any, is read): %s",
-                        listing, e)
+            logger.info("%s cannot be checked with the server now (trying the cache): %s", listing, e)
+            try:
+                fresh = self.source._cached_listing(listing)
+            except (OSError, ValueError):
+                raise e from None
+        self._checked.add(listing)
+        return fresh if fresh is not None else self.source._cached_listing(listing)
 
     def _fetch_listing_again(self, listing: str, conditional: bool = True) -> bool:
         """Over HTTP, once per Atlas: a listing (SAS_MANIFEST or CHEMBL_MANIFEST) fetched again from the server into
@@ -1121,25 +1121,28 @@ class Atlas:
         read again (also after HTTP 304: the copy in the cache is the server's, and may be newer than the one this
         Atlas read, e.g. when another Atlas fetched it since). False for a folder, or when it was done already (a file
         that still does not match is damaged). ValueError when the answer is not a listing (the one in the cache is
-        kept), OSError without network (then it may be fetched again later, e.g. by download())."""
+        kept), OSError without network. Both failures allow a later call to try again."""
         if self.source.url is None or listing in self._fetched_again:
             return False
         self._fetched_again.add(listing)
-        self._checked.add(listing)  # asked now: not checked again before it is read
+        if listing == CHEMBL_MANIFEST:
+            self._chembl_refresh_attempts += 1
         try:
-            self.source._fetch_again(listing, conditional)
+            fresh = self.source._fetch_again(listing, conditional)
         except FileNotFoundError:  # the release has no such folder
-            pass
-        except OSError:  # no answer now (e.g. no network): not done
+            fresh = None
+        except BaseException:  # A failed or interrupted refresh can be retried on a later call.
             self._fetched_again.discard(listing)
             raise
+        self._checked.add(listing)
         if listing == SAS_MANIFEST:
-            self._sas_files = None
+            self._sas_files = fresh
         else:
-            self._chembl_files = self._chembl_strict = None
+            self._chembl_files = fresh
+            self._chembl_strict = None
         return True
 
-    def _strict_links(self) -> dict:
+    def _strict_links(self, refresh_listing: bool = True) -> dict:
         """chembl_any/strict.json.gz, {"pvl": {PVL: [parent ChEMBL IDs]}, "xo": {PVL: name}} and, if it has it,
         "moa": {catalogue number: [UniProt]}, read once: the links of the strict ChEMBL values, the other drug a
         value's structure is, and the mechanisms ChEMBL records on a salt or alternative form of a drug
@@ -1149,7 +1152,7 @@ class Atlas:
         next time): the strict values are then as on a release without chembl_any/."""
         if self._chembl_strict is None:
             try:
-                links = _check_strict(self._chembl_json(CHEMBL_STRICT))
+                links = _check_strict(self._chembl_json(CHEMBL_STRICT, refresh_listing=refresh_listing))
             except (OSError, ValueError, EOFError, zlib.error) as e:
                 logger.warning('the "ChEMBL Strict" values of the page have fewer links and leave out mechanisms on '
                                'salt forms: %s/%s cannot be read: %s', CHEMBL_DIR, CHEMBL_STRICT, e)
@@ -1185,7 +1188,8 @@ class Atlas:
         ligand: any identifier of the drug, e.g. "imatinib", its PVL ID or a catalogue number (that entry's own run,
             if the release has one).
         pocket: a pocket number (P2Rank rank), e.g. 2; None (default): the pocket of the pair's highest-affinity pose;
-            "all": every pocket that has poses.
+            "all": every pocket with readable poses. A warning and ``selection.unavailable_pockets`` identify
+            scored pockets without mode data. A missing best pocket is never replaced by a different pocket.
         mode: 1 (default): the highest-affinity mode of the pocket; 2, 3, ...: that mode; "all": every mode of the
             pocket(s).
 
@@ -1200,9 +1204,20 @@ class Atlas:
         blocks = {k: block for k, block in enumerate(all_blocks, 1) if block and pdbqt.parse_modes(block)}
         docked = sorted(blocks)
         best_pocket, best_mode = int(row["pocket"]), int(row["mode"])
-        if best_pocket not in blocks:
-            raise ValueError(f"ligand {row['pvl']!r} has no docked pose in protein {uniprot!r} (the PocketVina Atlas "
-                             f"has no poses of this pair in its pose file)")
+        # A score and a separate top SDF can survive even when the archive lacks a pocket's PDBQT modes.
+        # Unscored slots in the fixed-width pose table are normal, especially for proteins with few pockets.
+        scored = {k for k in range(1, len(all_blocks) + 1) if row.get(f"p{k}") is not None}
+        unavailable = tuple(sorted((scored | {best_pocket}) - blocks.keys()))
+        if unavailable:
+            missing = ", ".join(map(str, unavailable))
+            available = ", ".join(map(str, docked)) or "none"
+            message = (f"{uniprot}/{row['pvl']}: Atlas mode data unavailable for scored pockets: {missing}. "
+                       f"Pockets with mode data: {available}.")
+            requested = best_pocket if pocket is None else pocket
+            if not blocks or requested in unavailable:
+                raise ValueError(message)
+            if pocket == "all":
+                logger.warning("%s Returning only available pockets.", message)
         poses = _pick_poses(blocks.get, docked, pocket, mode, best_pocket, best_mode, uniprot, row["pvl"])
         has_best = any((p.pocket, p.mode) == (best_pocket, best_mode) for p in poses)
         top = top_record(self.source, pair.ref["file"], int(row["top_off"]), int(row["top_len"])) if has_best else None
@@ -1211,6 +1226,7 @@ class Atlas:
                          smiles=library or docked_smiles, smiles_docked=docked_smiles or library, pocket=pocket,
                          mode=mode, best_pocket=best_pocket, best_mode=best_mode, vina=_short(row["vina"]),
                          docked_pockets=docked, poses=poses, top_sdf=_text(top) if top else None,
+                         unavailable_pockets=unavailable,
                          source=_PairSource(self, pair))
 
     def _poses(self, rows: List[Tuple[dict, int, dict]],
@@ -1291,9 +1307,9 @@ class Atlas:
         from .workspace import _initial, _page_sas, ligand_svg
 
         data = self._protein_json(uniprot)
-        rows = [dict(zip(data["columns"], r)) for r in data["rows"]]  # best first
+        rows = [dict(zip(data["columns"], r, strict=False)) for r in data["rows"]]  # best first
         drugs = [row for row in rows if not int(row["flags"] or 0) & NON_DRUG]
-        rank_of = dict(zip((row["cidx"] for row in drugs), _ranks([row["vina"] for row in drugs])))
+        rank_of = dict(zip((row["cidx"] for row in drugs), _ranks([row["vina"] for row in drugs]), strict=False))
         hits = [row for row in drugs if _int(row["pb"]) == 0]
         listed = list(hits[:max_ligands] if max_ligands is not None else hits)
         if pair is not None and all(row["cidx"] != pair.row["cidx"] for row in listed):
@@ -1332,7 +1348,7 @@ class Atlas:
             drugs_of_rows = [future.result() for future in later[3:]]
         checks, statuses = list(self.meta.get("pb_checks") or []), list(self.meta.get("pb_status") or [])
         items, ligands = [], {}
-        for row, (blocks, top), (info, across) in zip(listed, poses, drugs_of_rows):
+        for row, (blocks, top), (info, across) in zip(listed, poses, drugs_of_rows, strict=False):
             pockets = []
             for k, block in enumerate(blocks, 1):
                 modes = pdbqt.parse_modes(block) if block else []

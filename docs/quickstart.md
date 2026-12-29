@@ -1,12 +1,14 @@
 # Getting started
 
-This page shows you how to dock the example ligands of the repository into its two example proteins. The run should
-finish within one to two minutes on one GPU. After the [installation](installation.md), download the repository for its
-example files and run the steps in its folder:
+This page shows you how to dock the example ligands into two example proteins. After [installation](installation.md),
+copy the example files into a separate working directory. Running the examples there lets Python use the
+installed wheel on both macOS and Linux.
 
 ```bash
 git clone https://github.com/BIMSBbioinfo/PocketVina
-cd PocketVina
+mkdir pocketvina-example
+cp -R PocketVina/example pocketvina-example/
+cd pocketvina-example
 ```
 
 ## Input files
@@ -174,7 +176,8 @@ See [3D views](visualisation.md) and [PoseBusters checks](posebusters.md) for mo
 
 ## GPU
 
-A run uses one GPU, the first visible one. It docks as many pockets at the same time as the GPU memory holds, about
+On Apple silicon and AMD, start with one engine and the [laptop test](gpu-sharing.md#testing-a-laptop-gpu).
+On NVIDIA, the default is the first visible GPU. It docks as many pockets at the same time as the GPU memory holds, about
 6.4 GB each: 3 on a 24 GB P40, 5 on a 40 GB A100. For several GPUs, run one job per GPU, for example a SLURM array
 over parts of the protein list. See [GPUs and GPU sharing](gpu-sharing.md).
 

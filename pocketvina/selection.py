@@ -263,12 +263,14 @@ class Selection:
     Attributes: ``protein``, ``ligand`` (ids; for the Atlas the UniProt accession and the PVL ID), ``smiles``,
     ``pocket`` and ``mode`` (as selected), ``vina`` (the pair's lowest Vina score, kcal/mol), ``best_pocket`` /
     ``best_mode`` (where that pose is), ``poses`` (a table: pocket, mode, vina, rmsd_lb, rmsd_ub), ``name`` (the file
-    name stem, e.g. ``PV_1fbl_molecule1_top``).
+    name stem, e.g. ``PV_1fbl_molecule1_top``). ``unavailable_pockets`` lists scored Atlas pockets without
+    readable mode data. ``best_pocket`` and ``vina`` always describe the original pair.
     """
 
     def __init__(self, *, results_dir: Optional[str] = None, protein: str, ligand: str, ligand_idx: int, smiles: str,
                  smiles_docked: str, pocket: PocketArg, mode: ModeArg, best_pocket: int, best_mode: int, vina: float,
-                 docked_pockets: List[int], poses: List[Pose], top_sdf: Optional[str], source=None):
+                 docked_pockets: List[int], poses: List[Pose], top_sdf: Optional[str], source=None,
+                 unavailable_pockets: Tuple[int, ...] = ()):
         # source: where show(), bust() and export_protein() get the protein (protein_pdb) and the page (show); by
         # default the results directory (results_dir; None for a pair of the Atlas)
         self.results_dir = results_dir
@@ -278,6 +280,7 @@ class Selection:
         self.pocket, self.mode = pocket, mode
         self.best_pocket, self.best_mode, self.vina = best_pocket, best_mode, vina
         self.docked_pockets = list(docked_pockets)
+        self.unavailable_pockets = unavailable_pockets
         self._poses = list(poses)
         self._top_sdf = top_sdf
 
@@ -312,6 +315,8 @@ class Selection:
             where = f"pocket {self.best_pocket if self.pocket is None else self.pocket}"
             what = (f"{where}, the highest-affinity pose" if self.mode == 1 else
                     f"{where}, every mode" if self.mode == "all" else f"{where}, mode {self.mode}")
+        if self.pocket == "all" and self.unavailable_pockets:
+            what += " (mode data unavailable for pockets " + ", ".join(map(str, self.unavailable_pockets)) + ")"
         return f"{what}: {len(self._poses)} pose{'s' if len(self._poses) != 1 else ''}"
 
     def _per_pocket(self) -> List[Tuple[int, float, str]]:
@@ -411,13 +416,13 @@ class Selection:
             finally:
                 pool.close()
         rows = []
-        for p, result in zip(self._poses, results):
+        for p, result in zip(self._poses, results, strict=False):
             row = {"pocket": p.pocket, "mode": p.mode, "vina": p.vina, "pb_valid": None, "pb_status": None,
                    "failed_checks": None, **{n: None for n in names}}
             if "values" in result:
-                failed = [n for n, v in zip(names, result["values"]) if v is False]
+                failed = [n for n, v in zip(names, result["values"], strict=False) if v is False]
                 row.update(pb_valid=not failed, pb_status="invalid" if failed else "valid",
-                           failed_checks=", ".join(failed) or None, **dict(zip(names, result["values"])))
+                           failed_checks=", ".join(failed) or None, **dict(zip(names, result["values"], strict=False)))
             else:
                 row["pb_status"] = result.get("status", "error")
                 logger.warning("%s pocket %d mode %d: not checked (%s): %s", self.name, p.pocket, p.mode,
