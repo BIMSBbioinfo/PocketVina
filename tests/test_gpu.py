@@ -9,6 +9,7 @@ give the same results as one.
 import json
 import logging
 import os
+import queue
 import re
 import shlex
 import shutil
@@ -1170,3 +1171,162 @@ def test_pockets_dir_skips_p2rank(tmp_path, example_dir, fake_engine_env, use_gp
         assert sorted(set(runs.pocket)) == [1, 2]
     params = json.loads((tmp_path / "results" / "MANIFEST.json").read_text())["params"]
     assert params["pockets_dir"] == str(pockets_dir)
+
+
+@pytest.mark.parametrize("outcome", ["success", "error", "dropped"])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_completed_queue(tmp_path, monkeypatch, outcome, cancel):
+    """Stop the consumer until both slots have a result waiting behind a full queue."""
+    import gc
+    import weakref
+
+    class Payload(dict):
+        pass
+
+    calls, payloads = [], []
+    waiting = set()
+    changed = threading.Condition()
+
+    def produce(eng, call, slot, env):
+        calls.append(call.batch_no)
+        if outcome == "error":
+            raise ValueError(f"batch {call.batch_no}")
+        data = Payload(x=bytes([call.batch_no]))
+        payloads.append(weakref.ref(data))
+        return pipeline._CallOutput(engine.EngineResult(0, 0, ""), data, {}, 7)
+
+    monkeypatch.setattr(pipeline, "_run_call", produce)
+    slots = [pipeline._Slot(f"slot{i}", None, str(tmp_path), None) for i in range(2)]
+    pool = pipeline._SlotPool(slots, pipeline._Engine((20, 20, 20), 1, 7, 1, None))
+    put = pool.results.put
+
+    def observe(item, *args, **kwargs):
+        try:
+            put(item, *args, **kwargs)
+        except queue.Full:
+            with changed:
+                waiting.add(threading.get_ident())
+                changed.notify_all()
+            raise
+
+    monkeypatch.setattr(pool.results, "put", observe)
+    pocket = pipeline.Pocket(1, "test", 0, None, (0, 0, 0), None)
+    if outcome == "dropped":
+        pool.drop("p")
+    drained = False
+    try:
+        assert pool.results.maxsize == 2
+        for batch in range(12):
+            pool.submit(pipeline._Call("p", "", pocket, batch, "", {"x": 0}), 1)
+        with changed:
+            assert changed.wait_for(lambda: len(waiting) == 2, timeout=10)
+        assert pool.results.qsize() == 2
+        assert len(calls) == (0 if outcome == "dropped" else 4)
+        assert sum(ref() is not None for ref in payloads) == (4 if outcome == "success" else 0)
+        if not cancel:
+            seen = []
+            for _ in range(12):
+                done = pool.results.get(timeout=10)
+                batch = done.call.batch_no
+                seen.append(batch)
+                if outcome == "success":
+                    assert done.output.outputs["x"] == bytes([batch]) and done.error is None
+                elif outcome == "error":
+                    assert done.output is None and str(done.error) == f"batch {batch}"
+                else:
+                    assert done.output is done.error is None
+                del done
+            assert sorted(seen) == list(range(12))
+            drained = True
+    finally:
+        # Keep a regression in shutdown from hanging the suite.
+        closer = threading.Thread(target=pool.close, kwargs={"cancel": not drained}, daemon=True)
+        closer.start()
+        closer.join(timeout=10)
+        assert not closer.is_alive() and not pool.alive()
+    pool.close(cancel=True)
+    gc.collect()
+    assert pool.results.empty() and all(ref() is None for ref in payloads)
+
+
+def test_completed_queue_releases_previous_result(tmp_path, monkeypatch):
+    """The next engine call must not retain an output already consumed by the main thread."""
+    import gc
+    import weakref
+
+    class Payload(dict):
+        pass
+
+    started, release = threading.Event(), threading.Event()
+
+    def produce(eng, call, slot, env):
+        if call.batch_no == 2:
+            started.set()
+            assert release.wait(10)
+        return pipeline._CallOutput(engine.EngineResult(0, 0, ""), Payload(x=b"output"), {}, 7)
+
+    monkeypatch.setattr(pipeline, "_run_call", produce)
+    slot = pipeline._Slot("s", None, str(tmp_path), None)
+    pool = pipeline._SlotPool([slot], pipeline._Engine((20, 20, 20), 1, 7, 1, None))
+    try:
+        pocket = pipeline.Pocket(1, "test", 0, None, (0, 0, 0), None)
+        for batch in (1, 2):
+            pool.submit(pipeline._Call("p", "", pocket, batch, "", {"x": 0}), 1)
+        done = pool.results.get(timeout=10)
+        ref = weakref.ref(done.output.outputs)
+        del done
+        assert started.wait(10)
+        gc.collect()
+        assert ref() is None
+    finally:
+        release.set()
+        pool.close(cancel=True)
+
+
+@pytest.mark.parametrize("stop", ["finish", "error", "cancel"])
+def test_completed_queue_slow_writer(tmp_path, example_dir, fake_engine_env, stubs, use_gpus, monkeypatch, stop):
+    """Hold the first result until a second is queued and a third is waiting for space."""
+    use_gpus(fake_gpus(1))
+    plist, smiles = make_inputs(tmp_path, example_dir, ligands=("molecule1",), proteins=[FIXTURE_RECEPTOR])
+    settings = dict(top_pockets=6, procs_per_gpu=1)
+    reference = tmp_path / "reference"
+    run(plist, smiles, reference, tmp_path, **settings)
+    out = tmp_path / "out"
+    pv = PocketVinaGPU(atlas_config(plist, smiles, out, tmp_path / "tmp", **settings))
+    publish = pipeline._SlotPool._publish
+    record = pipeline._record_call
+    stalled = threading.Event()
+    started = len(fake_engine_env.calls())
+
+    def observed_publish(pool, done):
+        if done.call.pocket.rank == 3 and pool.results.full():
+            stalled.set()
+        return publish(pool, done)
+
+    def slow_record(writer, lig, eng, call, output):
+        if call.pocket.rank == 1:
+            assert stalled.wait(10)
+            assert len(fake_engine_env.calls()) - started == 3
+            if stop == "cancel":
+                raise KeyboardInterrupt
+            if stop == "error":
+                raise ValueError("synthetic writer failure")
+        return record(writer, lig, eng, call, output)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline._SlotPool, "_publish", observed_publish)
+        patch.setattr(pipeline, "_record_call", slow_record)
+        if stop == "cancel":
+            with pytest.raises(KeyboardInterrupt):
+                pipeline.run_atlas(pv)
+        else:
+            pipeline.run_atlas(pv)
+    assert stalled.is_set()
+    assert not os.listdir(tmp_path / "tmp")
+    assert not any(t.name.startswith("pocketvina-slot") for t in threading.enumerate())
+    if stop == "error":
+        assert "synthetic writer failure" in pv.failed_proteins[FIXTURE_ID]
+    if stop != "finish":
+        assert not (out / "manifest" / f"{FIXTURE_ID}.json").exists()
+        run(plist, smiles, out, tmp_path, **settings)
+    assert_same_results(reference, out, [FIXTURE_ID])

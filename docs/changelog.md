@@ -15,6 +15,8 @@
 
 - PocketVina requires pandas 3.1.2 or later and PyArrow 23 or later. Result tables keep
   missing text as `None` and preserve the existing Parquet format.
+- Atlas runs limit the number of completed engine calls waiting in memory while results are recorded.
+  Cancelling a run also releases workers waiting for space in the results queue.
 - PocketVina requires Python 3.12 or later.
 
 ## 0.4.9

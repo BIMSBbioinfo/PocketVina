@@ -38,6 +38,20 @@ Alternatively, `--gpus all` uses every visible GPU in one run.
 memory is retried with one engine less on that GPU. Each engine also keeps its ligands in RAM, about 0.8 GB for
 1000 ligands. The results do not depend on the number of GPUs or engines, so a stopped run can resume on other GPUs.
 
+## Completed results in host memory
+
+In Atlas runs the main thread records results while workers run engine calls. If recording falls behind,
+the queue holds one completed call per initial engine slot. Each worker can hold one more completed call
+while waiting for space. The main thread can be recording one call at the same time. For example, with
+two initial slots this handoff holds at most five completed calls. The queue capacity stays the same if
+an engine slot retires after a GPU memory error.
+
+A full queue pauses workers before they start another call. Cancelling the run releases waiting workers
+and discards unrecorded results. Proteins already committed to the results directory remain available.
+
+The limit counts calls. Their sizes vary with the number of ligands and poses and the size of each output.
+Reduce `--ligands-per-call` to make individual batches smaller. Other stages also use host memory.
+
 ## Sharing a GPU
 
 One engine keeps a GPU busy most of the time. A second engine fills the gaps, at the cost of another 6.4 GB of GPU
