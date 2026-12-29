@@ -4,16 +4,23 @@ set -euo pipefail
 root=$PWD
 wheels=("$root"/dist/pocketvina-*.whl)
 test "${#wheels[@]}" -eq 1
-work=$(mktemp -d)
-cd "$work"
-python -m venv venv
-source venv/bin/activate
-unset JAVA_HOME POCKETVINA_ENGINE PYTHONPATH
-python -m pip install "${wheels[0]}"
-python -m pip check
-pocketvina --version
-pocketvina setup gpu --help
-python - <<'PY'
+
+# No arguments keeps local builds independent of uv. CI also passes managed
+# interpreter versions to exercise the exact release artifact without rebuilding.
+check_wheel() (
+    local work
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    cd "$work"
+    unset JAVA_HOME POCKETVINA_ENGINE PYTHONPATH
+    "$1" -V
+    "$1" -m venv venv
+    source venv/bin/activate
+    python -m pip install "${wheels[0]}"
+    python -m pip check
+    pocketvina --version
+    pocketvina setup gpu --help
+    python - <<'PY'
 import os
 import subprocess
 import sys
@@ -47,15 +54,26 @@ probe = subprocess.run([exe, "--check-gpu"], env=dict(os.environ, POCKETVINA_GPU
 assert probe.returncode and "Invalid POCKETVINA_GPU_VENDOR" in probe.stderr, probe
 PY
 
-# Exercise the installed entry point, ligand preparation and output reader using the test engine.
-fixture="$root/tests/data/legacy_run/proteins"
-head -n 3 "$root/example/ligands.txt" > ligands.csv
-POCKETVINA_ENGINE="$root/tests/fake_engine.py" pocketvina dock \
-  --proteins "$fixture/structures" --pockets-dir "$fixture/pockets" \
-  --ligands ligands.csv --out results --top-pockets 1
-python - <<'PY'
+    # Exercise the installed entry point, ligand preparation and output reader using the test engine.
+    fixture="$root/tests/data/legacy_run/proteins"
+    head -n 3 "$root/example/ligands.txt" > ligands.csv
+    POCKETVINA_ENGINE="$root/tests/fake_engine.py" pocketvina dock \
+      --proteins "$fixture/structures" --pockets-dir "$fixture/pockets" \
+      --ligands ligands.csv --out results --top-pockets 1
+    python - <<'PY'
 from pocketvina import Results
 
 with Results("results") as results:
     assert results.pairs()["vina"].notna().sum() == 2
 PY
+)
+
+if (( $# == 0 )); then
+    check_wheel python
+else
+    uv python install --no-bin "$@"
+    for version in "$@"; do
+        interpreter=$(uv python find --managed-python "$version")
+        check_wheel "$interpreter"
+    done
+fi
