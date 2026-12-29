@@ -9,10 +9,11 @@ import logging
 import numbers
 import subprocess
 import tempfile
+import zlib
 from pathlib import Path
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import List, Dict, Tuple, Optional, Sequence, Union
+from typing import Iterable, List, Dict, Tuple, Optional, Sequence, Union
 
 import pandas as pd
 from rdkit import Chem
@@ -104,6 +105,67 @@ def read_structure(path) -> Tuple[str, str]:
     return kind, data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _receptor_model(lines: Iterable[str], structure) -> Optional[Tuple[int, int]]:
+    """Return the two wrapper line numbers for a single explicit model, or None for an implicit model."""
+    start = end = None
+    atoms = False
+    for i, line in enumerate(lines):
+        line = line.lstrip()
+        if line.startswith(("ATOM", "HETATM")):
+            if end is not None:
+                break
+            atoms = True
+        elif line.startswith("MODEL"):
+            label = line[5:].strip()
+            if start is not None or atoms or not line[5:6].isspace() or not label.isascii() or not label.isdecimal():
+                break
+            start = i
+        elif line.startswith("ENDMDL"):
+            if start is None or end is not None or not atoms or line[6:].strip():
+                break
+            end = i
+    else:
+        if start is None:
+            return None
+        if end is not None:
+            return start, end
+    raise ValueError(f"{structure}: multiple or ambiguous receptor models. Please extract one receptor model "
+                     "with no markers or one numbered MODEL/ENDMDL pair containing all atoms.")
+
+
+def validate_receptor_structure(structure) -> None:
+    """Check PDB and PDBQT boundaries without loading the whole input when reusing results."""
+    kind, gz = structure_kind(structure)
+    if kind != "cif":
+        with (gzip.open if gz else open)(structure, "rt", encoding="utf-8", errors="replace") as stream:
+            _receptor_model(stream, structure)
+
+
+def _single_receptor(text: str, structure) -> str:
+    """Remove only validated model wrappers. The rigid engine rejects both markers."""
+    if "MODEL" not in text and "ENDMDL" not in text:
+        return text
+    lines = text.splitlines(keepends=True)
+    markers = _receptor_model(lines, structure)
+    if markers is None:
+        return text
+    start, end = markers
+    del lines[end]
+    del lines[start]
+    return "".join(lines)
+
+
+def _normalized_receptor_copy(path) -> Optional[bytes]:
+    """Return engine-ready bytes only if a cached or database PDBQT needs a temporary copy."""
+    with open(path, "rb") as stream:
+        raw = stream.read()
+    if b"\r" not in raw and b"MODEL" not in raw and b"ENDMDL" not in raw:
+        return None
+    text = raw.decode("utf-8", "surrogateescape").replace("\r\n", "\n").replace("\r", "\n")
+    normalized = _single_receptor(text, path).encode("utf-8", "surrogateescape")
+    return normalized if normalized != raw else None
+
+
 def receptor_pdbqt(structure, legacy: bool = False) -> str:
     """Receptor PDBQT text for the engine, made from a PDB, mmCIF or PDBQT file (optionally gzipped).
 
@@ -111,13 +173,15 @@ def receptor_pdbqt(structure, legacy: bool = False) -> str:
     The receptor is rigid, so it is written as one (``obabel -xr``): the same atoms, types, charges and coordinates
     as before, in input order, in well under a second; ``legacy=True`` writes the pre-v0.2 output (atoms in the order
     of OpenBabel's torsion tree, byte-identical to ``obabel cleaned.pdb -O x.pdbqt``), which takes tens of seconds for
-    a large protein. mmCIF is first converted to PDB by OpenBabel; a PDBQT file is used as it is.
+    a large protein. mmCIF is first converted to PDB by OpenBabel; PDBQT records keep their order and content
+    with LF newlines and a single model's wrappers removed.
     """
     kind, text = read_structure(structure)
-    if kind == "pdbqt":
-        return text
     if kind == "cif":
         text = pybel.readstring("mmcif", text).write("pdb")
+    text = _single_receptor(text, structure)
+    if kind == "pdbqt":
+        return text
     cleaned = "".join(line for line in text.splitlines(True)
                       if line.startswith(("ATOM", "HETATM")) and "HOH" not in line)
     if not cleaned:
@@ -466,6 +530,7 @@ class P2RankProcessor:
         self.logger.info(f"Running P2Rank on {pdb_file}")
 
         try:
+            validate_receptor_structure(pdb_file)
             # on a Java too old or too new for it P2Rank would be downloaded and started only to stop with a Java or
             # Groovy error: say what to do instead. A Java whose version cannot be read is tried.
             found = p2rank.java_version()
@@ -553,8 +618,16 @@ class P2RankProcessor:
                 pdbqt_file = os.path.join(self.structures_dir, f"{base_name}.pdbqt")
                 pockets_csv = os.path.join(self.pockets_dir, f"{base_name}.csv")
 
-                # Check if both files already exist
-                if os.path.exists(pdbqt_file) and os.path.exists(pockets_csv):
+                cached = os.path.exists(pdbqt_file) and os.path.exists(pockets_csv)
+                try:
+                    validate_receptor_structure(pdb_file)
+                    if cached:
+                        validate_receptor_structure(pdbqt_file)
+                except (OSError, EOFError, ValueError, zlib.error) as e:
+                    self.logger.error(f"Cannot use receptor {pdb_file}: {e}")
+                    results[pdb_file] = False
+                    continue
+                if cached:
                     self.logger.info(f"Skipping {base_name}: files already exist")
                     results[pdb_file] = True
                     continue
@@ -668,52 +741,25 @@ class PocketVinaGPU:
     def _process_protein_paths(self) -> Dict[str, Dict]:
         """Process proteins from direct paths using P2Rank"""
         results = {}
-
-        # Read protein paths from file
+        # The same source and cache checks apply to preparation and execution.
         protein_paths = read_protein_list(self.config.protein_paths)
-
-        for protein_path in protein_paths:
+        prepared = self._get_p2rank_processor().process_file_list(protein_paths)
+        for protein_path, success in prepared.items():
+            if not success:
+                continue
             base_name = os.path.splitext(os.path.basename(protein_path))[0]
             pdbqt_path = os.path.join(self.paths.structures_dir, f"{base_name}.pdbqt")
             pockets_csv = os.path.join(self.paths.pockets_dir, f"{base_name}.csv")
-
-            # Check if both files already exist
-            if os.path.exists(pdbqt_path) and os.path.exists(pockets_csv):
-                self.logger.info(f"Found existing files for {base_name}, skipping P2Rank processing")
-                try:
-                    df = pd.read_csv(pockets_csv)
-                    df.columns = df.columns.str.strip().str.lower()
-                    results[protein_path] = {
-                        'pdbqt_path': os.path.abspath(pdbqt_path),
-                        'pockets_csv': os.path.abspath(pockets_csv),
-                        'pockets': df.to_dict('records')
-                    }
-                    continue
-                except Exception as e:
-                    self.logger.error(f"Error reading existing files for {base_name}: {e}")
-
-        # Process remaining proteins with P2Rank
-        remaining_proteins = [p for p in protein_paths if p not in results]
-        if remaining_proteins:
-            p2rank_results = self._get_p2rank_processor().process_file_list(remaining_proteins)
-
-            for protein_path, success in p2rank_results.items():
-                if not success:
-                    continue
-
-                base_name = os.path.splitext(os.path.basename(protein_path))[0]
-                protein_data = {
-                    'pdbqt_path': os.path.abspath(os.path.join(self.paths.structures_dir, f"{base_name}.pdbqt")),
-                    'pockets_csv': os.path.abspath(os.path.join(self.paths.pockets_dir, f"{base_name}.csv"))
+            try:
+                df = pd.read_csv(pockets_csv)
+                df.columns = df.columns.str.strip().str.lower()
+                results[protein_path] = {
+                    "pdbqt_path": os.path.abspath(pdbqt_path),
+                    "pockets_csv": os.path.abspath(pockets_csv),
+                    "pockets": df.to_dict("records"),
                 }
-
-                try:
-                    df = pd.read_csv(protein_data['pockets_csv'])
-                    df.columns = df.columns.str.strip().str.lower()
-                    protein_data['pockets'] = df.to_dict('records')
-                    results[protein_path] = protein_data
-                except Exception as e:
-                    self.logger.error(f"Error reading pockets for {protein_path}: {e}")
+            except Exception as e:
+                self.logger.error(f"Error reading pockets for {protein_path}: {e}")
 
         return results
 
@@ -729,6 +775,11 @@ class PocketVinaGPU:
                 self.protein_id = protein_id
                 protein_file = self.get_database_protein_file()
                 if not protein_file:
+                    continue
+                try:
+                    validate_receptor_structure(protein_file)
+                except (OSError, EOFError, ValueError, zlib.error) as e:
+                    self.logger.error(f"Cannot use receptor {protein_file}: {e}")
                     continue
 
                 pockets = self.read_database_pockets()
@@ -1175,7 +1226,15 @@ class PocketVinaGPU:
         if own_cwd:
             cwd = engine.resolve_tmp_dir(self.config.tmp_dir)
 
+        normalized_dir = None
         try:
+            # Cached and database PDBQT files bypass conversion. Keep the basename used for output names.
+            normalized = _normalized_receptor_copy(protein_file)
+            if normalized is not None:
+                normalized_dir = tempfile.mkdtemp(prefix="receptor-", dir=cwd)
+                protein_file = os.path.join(normalized_dir, os.path.basename(protein_file))
+                with open(protein_file, "wb") as stream:
+                    stream.write(normalized)
             for pocket in pockets_to_process:
                 for folder, batch_num in batch_folders:
                     try:
@@ -1206,6 +1265,8 @@ class PocketVinaGPU:
                     except Exception as e:
                         self.logger.error(f"Error in docking: {e}")
         finally:
+            if normalized_dir is not None:
+                shutil.rmtree(normalized_dir, ignore_errors=True)
             if own_cwd:
                 shutil.rmtree(cwd, ignore_errors=True)
 

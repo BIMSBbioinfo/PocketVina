@@ -40,6 +40,7 @@ def make(tmp_path, monkeypatch):
     (db / "pockets/pdbMOCK.ent.gz_predictions.csv").write_text(pockets)
 
     def fake_proteins(processor, path):
+        (Path(processor.structures_dir) / "MOCK.pdbqt").write_text("synthetic")
         (Path(processor.pockets_dir) / "MOCK.csv").write_text(pockets)
         return {"MOCK.pdb": True}
 
@@ -245,6 +246,7 @@ def test_cross_receptor_collision_stops_before_overwrite(make, monkeypatch):
 
     def proteins(processor, path):
         for name in ("A", "A-pocket1-B"):
+            (Path(processor.structures_dir) / (name + ".pdbqt")).write_text("synthetic")
             (Path(processor.pockets_dir) / (name + ".csv")).write_text("rank,center_x,center_y,center_z\n1,0,0,0\n")
         return {"A.pdb": True, "A-pocket1-B.pdb": True}
 

@@ -98,13 +98,20 @@ part=$(printf "proteins.part.%03d" "$SLURM_ARRAY_TASK_ID")
 pocketvina dock --proteins "$part" --ligands ligands.csv --out results --top-pockets 5
 ```
 
-The first task prepares the ligands, and later tasks reuse them. Do not use `--force` in array tasks. It replaces
-the run that the other tasks write into.
+Tasks share the prepared ligands recorded in the run manifest. **Do not use
+`--force` in array tasks.** Rewriting the run definition conflicts with other
+workers using its settings and prepared ligands. When the ligand mapping stays
+the same, completed proteins keep their results even after a settings change.
+To recompute all proteins, submit the array with a **new output directory**.
 
 ## Resume and check
 
 To resume, submit the same job or array again. Proteins that are done are skipped. A cancelled job cleans up after
 itself, so `#SBATCH --requeue` is safe.
+
+Keep the `initialization/` directory when copying a run. If a task stops after
+publishing `MANIFEST.json`, another task can restore the exact prepared ligand
+table from the referenced snapshot. See [recovery and retention](output-format.md#recovering-prepared-ligands).
 
 To see how far a run is:
 

@@ -4,6 +4,9 @@
 
 ### Added
 
+- Atlas can recover the prepared ligand table after interrupted initialization. Resuming a run checks the input
+  structures and supplied pocket files before reusing completed results. Older results without fingerprints
+  produce a warning. Receptor preparation rejects ambiguous or multiple models.
 - `pip install pocketvina` includes Java 21 for Linux x86_64 and Apple silicon.
   An explicit `JAVA_HOME` takes precedence. The `mac`, `nvidia` and `amd` extras are optional aliases.
 - Apple silicon wheels target macOS 14 and later. The Linux engine selects NVIDIA first, then AMD

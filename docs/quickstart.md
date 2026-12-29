@@ -21,6 +21,9 @@ The protein list is a text file with one structure file per line. PDB, mmCIF and
 A relative path is relative to the folder of the list. The file name without extension is the protein id, such as
 `1fbl`.
 
+Supply one receptor model per file. For PDB and PDBQT, use either no model markers or one numbered
+`MODEL` record with a matching `ENDMDL`. See [receptor input checks](faq.md#receptor-models).
+
 ```text
 /path/to/protein1.pdb
 /path/to/protein2.pdb

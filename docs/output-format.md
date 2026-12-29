@@ -10,6 +10,8 @@ A run writes this folder:
 ```text
 results/
   MANIFEST.json                      the run: PocketVina version, settings, checksum of the ligand list
+  initialization/ligands-<digest>-<uuid>.parquet
+                                     retained immutable prepared-ligand snapshots
   manifest/<protein_id>.json         written last for each protein: the protein is done
   poses/<protein_id>.poses           highest-affinity pose per ligand as SDF, every engine output as PDBQT
   structures/<protein_id>.pdb.gz     the input structure, gzipped
@@ -24,11 +26,86 @@ results/
     posebusters/<protein_id>.parquet  after PoseBusters checks
 ```
 
-A protein is done when its `manifest/<protein_id>.json` exists. A new run skips the done proteins.
+A protein is done when its `manifest/<protein_id>.json` exists. A resumed run checks its input identity before
+skipping it. Newly computed proteins, including those with no pockets, store an input fingerprint in the manifest.
 
-A folder holds one run. `MANIFEST.json` keeps the settings that change the results, such as box, seed, pockets and
-P2Rank model. Docking into the folder with other settings or ligands is refused. Use a new folder, or `--force` to
-replace the run. You can change the GPUs, the temp folder and the timeouts.
+```json
+{
+  "summary": {
+    "input_identity": {
+      "version": 1,
+      "structure_sha256": "<64 lowercase hexadecimal characters>",
+      "pocket_source": "predicted",
+      "pockets_sha256": null
+    }
+  }
+}
+```
+
+`structure_sha256` hashes the input structure bytes, decompressing gzipped inputs first. Changing gzip metadata
+alone does not change the identity. For supplied predictions, `pocket_source` is `"supplied"` and
+`pockets_sha256` hashes the exact CSV bytes. Even formatting changes count. The identity contains no paths, so
+moving identical input files preserves it. Predicted pockets use the structure identity together with the existing
+run-level P2Rank settings. Resume validation does not run P2Rank again. This does not fingerprint the P2Rank
+executable or model files. The separate `receptor_sha256` still identifies the prepared receptor given to the engine.
+
+A changed structure, supplied CSV or pocket source stops reuse of known results. Missing or unreadable inputs,
+malformed identities and unsupported identity versions also stop the run. Use a **new output directory** for changed
+inputs. The `--force` option does not bypass this check or redock a retained completed protein. The existing committed results
+are preserved. Inputs are also checked again after preparation and staging. A protein whose inputs changed during
+preparation is left uncommitted for retry.
+
+Older or imported protein manifests without the `input_identity` field remain readable and are skipped with one
+warning per invocation that their input identity could not be verified. No current fingerprints are added to those
+legacy manifests. A present but invalid field is an error. This extension changes neither the Parquet schemas nor
+the PVATLAS1 pose format.
+
+### Resuming and changing settings
+
+`MANIFEST.json` records the prepared ligands and settings such as the box, seed,
+pockets and P2Rank model. If the inputs and settings match, a resumed run
+reuses completed proteins and processes the remaining ones. You can change
+temporary folders, timeouts and NVIDIA scheduling options.
+
+Changing settings or ligands requires a new output directory or `--force`.
+With `--force`, PocketVina replaces the run definition. What happens to completed
+proteins depends on the ordered ligand IDs and input SMILES.
+
+- If they still map to the same indexes, completed proteins keep their original
+  results. Other proteins use the new settings. This can mix results from
+  different settings in one directory. The input checks above still apply.
+- If the mapping changes, PocketVina removes completion markers so requested
+  proteins run again. Other files from the previous run may remain.
+
+To recompute **every requested protein**, use a **new output directory**.
+For example, use separate folders to compare two seeds.
+
+```bash
+pocketvina dock --proteins proteins.txt --ligands ligands.csv --out results-seed-7 --seed 7
+pocketvina dock --proteins proteins.txt --ligands ligands.csv --out results-seed-8 --seed 8
+```
+
+Using `--out results-seed-7 --seed 8 --force` would keep completed seed-7 results
+if the ligand mapping was unchanged.
+
+### Recovering prepared ligands
+
+Copy the **whole results directory**, including `initialization/`. Each new
+manifest references a verified snapshot through `initial_ligands.path` and
+`initial_ligands.sha256`. The latter identifies the exact Parquet bytes.
+The existing `ligands_sha256` covers the prepared values, including coordinates.
+
+The snapshot is saved before the run manifest. If startup stops after the
+manifest is published, the next task restores a missing `tables/ligands.parquet`
+from that snapshot. Concurrent starters use the same prepared coordinates,
+even when they generated different conformers. An invalid or missing referenced
+snapshot or a conflicting table stops recovery. Older runs without a snapshot
+can restore a missing table only if preparation reproduces the original digest.
+
+Concurrent starts and forced replacements can leave extra snapshots on disk.
+PocketVina keeps them to avoid deleting files another process may still need.
+Do not run `--force` concurrently. Recovery covers process interruptions.
+It cannot guarantee recovery after power loss.
 
 ## Reading results
 
