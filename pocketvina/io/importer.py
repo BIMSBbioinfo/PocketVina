@@ -104,9 +104,9 @@ def _find_inputs(src: str) -> Dict[str, str]:
     return found
 
 
-def _find_outputs(src: str, bases: Set[str]) -> Tuple[Dict[Tuple[str, int, str], str], List[str]]:
-    """Engine outputs in the ``*_out`` folders: ``{(receptor_base, pocket, ligand name): path}`` and the names of
-    output files that belong to no known receptor."""
+def _find_outputs(src: str, bases: Set[str]) -> Tuple[Dict[str, Dict[Tuple[int, str], str]], List[str]]:
+    """Group engine outputs by receptor base and then by (pocket, ligand name).
+    Also return the names of output files that belong to no known receptor."""
     found, unknown = {}, []
     for d in _listdir(src):
         folder = os.path.join(src, d)
@@ -125,17 +125,20 @@ def _find_outputs(src: str, bases: Set[str]) -> Tuple[Dict[Tuple[str, int, str],
             if key is None:
                 unknown.append(n)
                 continue
-            if key in found:
-                if _read(found[key]) != _read(path):
-                    raise ValueError(f"two different engine outputs for receptor {key[0]}, pocket {key[1]}, ligand "
-                                     f"{key[2]}: {found[key]} and {path}")
+            base, pocket, name = key
+            outputs = found.setdefault(base, {})
+            if (pocket, name) in outputs:
+                previous = outputs[pocket, name]
+                if _read(previous) != _read(path):
+                    raise ValueError(f"two different engine outputs for receptor {base}, pocket {pocket}, ligand "
+                                     f"{name}: {previous} and {path}")
                 continue
-            found[key] = path
+            outputs[pocket, name] = path
     return found, unknown
 
 
-def _read_configs(src: str) -> Dict[Tuple[str, int], Tuple[float, float, float]]:
-    """``{(receptor_base, pocket): (size_x, size_y, size_z)}`` from the engine configs in ``configs/``."""
+def _read_configs(src: str) -> Dict[str, Dict[int, Tuple[float, float, float]]]:
+    """Box sizes by receptor base and pocket rank. The last valid config for each rank wins."""
     folder = os.path.join(src, "configs")
     out = {}
     for n in _listdir(folder):
@@ -152,23 +155,23 @@ def _read_configs(src: str) -> Dict[Tuple[str, int], Tuple[float, float, float]]
             receptor = os.path.basename(values["receptor"].replace("\\", "/"))
             if not receptor.endswith(".pdbqt"):
                 raise ValueError(f"receptor {receptor!r} is not a .pdbqt file")
-            key = (_base(receptor), int(values["pocket_rank"]))
-            out[key] = tuple(float(values[f"size_{c}"]) for c in "xyz")
+            rank = int(values["pocket_rank"])
+            size = tuple(float(values[f"size_{c}"]) for c in "xyz")
+            out.setdefault(_base(receptor), {})[rank] = size
         except (KeyError, ValueError) as e:
             logger.debug("%s: not a PocketVina engine config (%s)", path, e)
     return out
 
 
-def _box_sizer(configs, base: str):
-    """Box size of a pocket rank: its own config, else the one size used for this receptor (or the whole run; the
-    legacy run had one box size), else NaN."""
-    def single(sizes):
-        sizes = set(sizes)
-        return sizes.pop() if len(sizes) == 1 else None
+def _single_size(sizes):
+    sizes = set(sizes)
+    return sizes.pop() if len(sizes) == 1 else None
 
-    default = single(v for (b, _), v in configs.items() if b == base) or single(configs.values())
-    default = default or (float("nan"),) * 3
-    return lambda rank: configs.get((base, rank)) or default
+
+def _box_sizer(configs, run_default):
+    """Use the exact rank, then a uniform receptor size, then a uniform run size."""
+    default = _single_size(configs.values()) or run_default or (float("nan"),) * 3
+    return lambda rank: configs.get(rank, default)
 
 
 def _number(row: dict, key: str, required: bool = True) -> Optional[float]:
@@ -318,13 +321,13 @@ def import_legacy(output_dir: str, results_dir: str, smiles_file: Optional[str] 
     receptors = _find_receptors(src)
     if not receptors:
         raise ValueError(f"{src} is not a legacy PocketVina output_dir: no proteins/structures/*.pdbqt")
-    pids = {}
+    bases_by_pid = {}
     for base, path in receptors.items():
         pid = protein_id_from_path(path)
-        if pid in pids.values():
-            other = next(b for b, p in pids.items() if p == pid)
+        if pid in bases_by_pid:
+            other = bases_by_pid[pid]
             raise ValueError(f"receptors {other}.pdbqt and {base}.pdbqt both give protein_id {pid!r}")
-        pids[base] = pid
+        bases_by_pid[pid] = base
 
     inputs = _find_inputs(src)
     outputs, unknown = _find_outputs(src, set(receptors))
@@ -333,34 +336,36 @@ def import_legacy(output_dir: str, results_dir: str, smiles_file: Optional[str] 
                        os.path.join(src, "proteins", "structures"),
                        ", ".join(unknown[:5]) + (" ..." if len(unknown) > 5 else ""))
     configs = _read_configs(src)
+    # Include configs for unknown receptors, but only after resolving duplicate ranks.
+    run_default = _single_size(size for group in configs.values() for size in group.values())
     smiles_rows = None
     if smiles_file is not None:
         from ..ligands import read_smiles_file
         smiles_file = os.path.abspath(os.path.expanduser(os.fspath(smiles_file)))
         smiles_rows = read_smiles_file(smiles_file)
-    ligand_rows = _ligand_rows(smiles_rows, inputs, {name for _, _, name in outputs}, smiles_file)
+    docked = {name for group in outputs.values() for _, name in group}
+    ligand_rows = _ligand_rows(smiles_rows, inputs, docked, smiles_file)
 
     results = ResultsDir(results_dir)
     results.init_run(dict(source=SOURCE, ligand_prep="legacy"), ligand_rows, force=force, tmp_dir=tmp_dir)
     base_tmp = resolve_tmp_dir(tmp_dir)
     try:
-        for base in sorted(receptors, key=_natural_key):
-            pid = pids[base]
+        for pid, base in sorted(bases_by_pid.items(), key=lambda item: _natural_key(item[1])):
             if results.is_done(pid) and not force:
                 logger.info("%s: already imported, skipped", pid)
                 continue
-            mine = {(k, name): path for (b, k, name), path in outputs.items() if b == base}
-            _import_protein(results, pid, src, receptors[base], mine, configs, ligand_rows, base_tmp, gzip_level)
+            _import_protein(results, pid, src, receptors[base], outputs.get(base, {}), configs.get(base, {}),
+                            run_default, ligand_rows, base_tmp, gzip_level)
     finally:
         shutil.rmtree(base_tmp, ignore_errors=True)
     return results.path
 
 
-def _import_protein(results: ResultsDir, pid: str, src: str, receptor_path: str, outputs, configs, ligand_rows,
-                    base_tmp: str, gzip_level: int) -> None:
+def _import_protein(results: ResultsDir, pid: str, src: str, receptor_path: str, outputs, configs, run_default,
+                    ligand_rows, base_tmp: str, gzip_level: int) -> None:
     base = _base(os.path.basename(receptor_path))
     receptor = _read(receptor_path)
-    ranks = sorted({k for k, _ in outputs} | {k for b, k in configs if b == base})
+    ranks = sorted({k for k, _ in outputs} | set(configs))
     notes = []
     high = [k for k in ranks if k > MAX_POCKET]
     if high:
@@ -376,7 +381,7 @@ def _import_protein(results: ResultsDir, pid: str, src: str, receptor_path: str,
     pockets_csv = os.path.join(src, "proteins", "pockets", f"{base}.csv")
     pocket_rows = []
     if os.path.isfile(pockets_csv):
-        pocket_rows = _read_pockets(pockets_csv, pid, _box_sizer(configs, base))
+        pocket_rows = _read_pockets(pockets_csv, pid, _box_sizer(configs, run_default))
     else:
         logger.warning("%s: no P2Rank predictions at %s, the pockets table stays empty", pid, pockets_csv)
     uniprot = _uniprot(pid)

@@ -16,6 +16,7 @@
 - PocketVina requires pandas 3.1.2 or later and PyArrow 23 or later. Result tables keep
   missing text as `None` and preserve the existing Parquet format.
 - PocketVina requires Python 3.12 or later.
+- Legacy imports group engine outputs and box sizes by receptor to avoid repeated scans of the whole run.
 
 ## 0.4.9
 

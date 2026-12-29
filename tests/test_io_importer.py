@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
@@ -14,8 +15,9 @@ import pytest
 from rdkit import Chem
 
 from pocketvina import convert, pdbqt
-from pocketvina.io import posefile
+from pocketvina.io import importer, posefile
 from pocketvina.io.importer import _natural_key, import_legacy
+from pocketvina.io.results import Results
 from pocketvina.io.tables import read_table
 from pocketvina.io.writer import ResultsDir
 
@@ -270,6 +272,100 @@ def test_configs_with_different_sizes(legacy_run_dir, tmp_results):
     sizes = read_table(Path(tmp_results, "tables", "pockets", f"{PID}.parquet"))[["size_x", "size_y", "size_z"]]
     assert (sizes.iloc[0] == 20).all() and (sizes.iloc[1] == 30).all()
     assert sizes.iloc[2:].isna().all().all()  # no single size to fall back to
+
+
+def _copy_receptor(root, base):
+    root = Path(root)
+    for folder, suffix in (("structures", ".pdbqt"), ("pockets", ".csv")):
+        path = root / "proteins" / folder / (PID + suffix)
+        shutil.copyfile(path, path.with_name(base + suffix))
+    for path in (root / "batch_1_out").glob(f"{PID}-pocket*_out.pdbqt"):
+        shutil.copyfile(path, path.with_name(base + path.name[len(PID):]))
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_config_fallback_across_receptors(legacy_run_dir, tmp_results, mixed):
+    _copy_receptor(legacy_run_dir, "other")
+    size = (21, 22, 23)
+    # The last batch in natural order wins. Only that final value contributes to the run default.
+    write_config(legacy_run_dir, PID, 1, (10, 10, 10), batch=2)
+    write_config(legacy_run_dir, PID, 1, size, batch=10)
+    write_config(legacy_run_dir, "unknown", 3, (31, 32, 33) if mixed else size)
+    import_legacy(legacy_run_dir, tmp_results)
+    with Results(tmp_results) as r:
+        columns = ["size_x", "size_y", "size_z"]
+        assert (r.pockets(PID)[columns].to_numpy() == size).all()
+        other = r.pockets("other")[columns]
+        assert not other.empty
+        if mixed:
+            assert other.isna().all().all()
+        else:
+            assert (other.to_numpy() == size).all()
+        assert set(r.pocket_runs("other").pocket) == {1, 2}
+
+
+def test_receptor_matching_order_and_resume(legacy_run_dir, tmp_results, tmp_path, caplog):
+    for base in ("rec10", "rec2", "rec", "rec-pocket1-shadow"):
+        _copy_receptor(legacy_run_dir, base)
+    folder = Path(legacy_run_dir, "batch_1_out")
+    source = folder / "rec-pocket1-shadow-pocket1-molecule2_cleaned_out.pdbqt"
+    duplicate = Path(legacy_run_dir, "batch_2_out", source.name)
+    duplicate.parent.mkdir()
+    shutil.copyfile(source, duplicate)
+    with caplog.at_level(logging.INFO, logger=importer.__name__):
+        import_legacy(legacy_run_dir, tmp_results)
+    order = [record.getMessage().split(":")[0] for record in caplog.records
+             if record.name == importer.__name__ and ": imported " in record.getMessage()]
+    assert order == [PID, "rec", "rec2", "rec10", "rec-pocket1-shadow"]
+    with Results(tmp_results) as r:
+        assert r.ligands().ligand_id.tolist() == list(NAMES)
+        assert r.pose_block("rec-pocket1-shadow", "molecule2", 1).encode() == source.read_bytes()
+        files = r.export(tmp_path / "export", "all", "pdbqt", protein="rec-pocket1-shadow")
+        assert sorted(Path(f).read_bytes() for f in files) == sorted(
+            f.read_bytes() for f in folder.glob("rec-pocket1-shadow-pocket*_out.pdbqt"))
+    before = digests(tmp_results)
+    import_legacy(legacy_run_dir, tmp_results)
+    assert digests(tmp_results) == before
+    duplicate.write_bytes(source.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="two different engine outputs for receptor rec-pocket1-shadow"):
+        import_legacy(legacy_run_dir, tmp_results)
+    assert digests(tmp_results) == before
+
+
+@pytest.mark.parametrize("count", [2, 6])
+def test_import_scans_global_mappings_once(legacy_run_dir, tmp_results, monkeypatch, count):
+    class CountVisits(Mapping):
+        def __init__(self, data):
+            self.data = data
+            self.visits = 0
+
+        def __getitem__(self, key):
+            return self.data[key]
+
+        def __len__(self):
+            return len(self.data)
+
+        def __iter__(self):
+            for key in self.data:
+                self.visits += 1
+                yield key
+
+    bases = [PID] + [f"rec{i}" for i in range(count - 1)]
+    for base in bases[1:]:
+        _copy_receptor(legacy_run_dir, base)
+    for base in bases:
+        write_config(legacy_run_dir, base, 1)
+    found, unknown = importer._find_outputs(legacy_run_dir, set(bases))
+    outputs = CountVisits(found)
+    configs = CountVisits(importer._read_configs(legacy_run_dir))
+    monkeypatch.setattr(importer, "_find_outputs", lambda *args: (outputs, unknown))
+    monkeypatch.setattr(importer, "_read_configs", lambda *args: configs)
+    import_legacy(legacy_run_dir, tmp_results)
+    assert outputs.visits <= len(outputs)
+    assert configs.visits <= len(configs)
+    rd = ResultsDir(tmp_results)
+    assert rd.done_proteins() == set(bases)
+    assert all(rd.protein_manifest(base)["summary"]["n_outputs"] == 4 for base in bases)
 
 
 def test_pockets_ranked_above_int8_are_left_out(legacy_run_dir, tmp_results, real_run, caplog):
