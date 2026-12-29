@@ -936,6 +936,8 @@ def test_page_links_to_the_feedback_form_in_a_new_tab():
             in js)
     assert "<iframe" not in js and "forms.gle" not in js.replace(url, "")   # the link only, never an embedded form
     assert "allow-popups" in workspace.SANDBOX                              # or the new tab is blocked in a notebook
-    root = Path(workspace.__file__).resolve().parent.parent
-    for doc in ("README.md", "docs/index.md"):
-        assert url in (root / doc).read_text(encoding="utf-8"), doc
+    root = Path(__file__).resolve().parent.parent
+    assert url in (root / "README.md").read_text(encoding="utf-8")
+    # The source distribution includes the README but omits the documentation tree.
+    if (root / "docs").exists() or not (root / "PKG-INFO").is_file():
+        assert url in (root / "docs" / "index.md").read_text(encoding="utf-8")

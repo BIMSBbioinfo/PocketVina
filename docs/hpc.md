@@ -98,13 +98,15 @@ part=$(printf "proteins.part.%03d" "$SLURM_ARRAY_TASK_ID")
 pocketvina dock --proteins "$part" --ligands ligands.csv --out results --top-pockets 5
 ```
 
-The first task prepares the ligands, and later tasks reuse them. Do not use `--force` in array tasks. It replaces
-the run that the other tasks write into.
+The first task prepares the ligands, and later tasks reuse them. Do not use `--force` in array tasks.
+It can change the run definition shared by all tasks.
 
 ## Resume and check
 
-To resume, submit the same job or array again. Proteins that are done are skipped. A cancelled job cleans up after
-itself, so `#SBATCH --requeue` is safe.
+To resume, submit the same job or array again with unchanged inputs. PocketVina skips completed proteins
+when you resubmit or when Slurm restarts a job with `#SBATCH --requeue`.
+If you change structures, pocket files, docking settings or engine versions, give all tasks a
+[new output folder](output-format.md#results-directory).
 
 To see how far a run is:
 

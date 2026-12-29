@@ -2,13 +2,12 @@
 
 ## Supported versions
 
-Only the latest 0.4.x release gets security fixes. A fix comes out as a new release, and older versions are not
-patched, so please update first and check whether the problem is still there. `pocketvina --version` shows the
-version you have.
+Only the latest stable release gets security fixes. Check your version with `pocketvina --version`.
+If you use an older release, please update and check whether the problem persists.
 
 | Version                | Supported |
 | ---------------------- | --------- |
-| Latest 0.4.x release   | Yes       |
+| Latest stable release  | Yes       |
 | Older releases         | No        |
 
 ## Reporting a vulnerability
