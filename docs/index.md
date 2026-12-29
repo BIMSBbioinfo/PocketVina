@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a style="display:inline-block" href="installation.html#linux-with-nvidia-or-amd"><img src="https://img.shields.io/badge/Linux_x86__64-%E2%80%8B-507600?logo=linux&logoColor=white#svgView(viewBox(0,0,105,20))" width="105" height="20" alt="Linux x86_64"/><img src="https://img.shields.io/badge/NVIDIA-507600?logo=nvidia&logoColor=white#svgView(viewBox(3,0,66,20))" width="66" height="20" alt="NVIDIA"/></a>
+  <a href="installation.html#linux-with-nvidia-or-amd"><img src="https://wsrv.nl/?url=https://img.shields.io/badge/Linux_x86__64-_-507600%3Flogo%3Dlinux%26logoColor%3Dwhite&amp;w=105&amp;h=20&amp;fit=cover&amp;a=left&amp;dpr=8&amp;output=png" width="105" alt="Linux x86_64"/><img src="https://wsrv.nl/?url=https://img.shields.io/badge/NVIDIA-507600%3Flogo%3Dnvidia%26logoColor%3Dwhite&amp;w=66&amp;h=20&amp;fit=cover&amp;a=right&amp;dpr=8&amp;output=png" width="66" alt="NVIDIA"/></a>
   <a href="installation.html#macbook-and-other-apple-silicon-macs"><img src="https://img.shields.io/badge/macOS_14+-Apple_silicon-303238?logo=apple&logoColor=white" alt="macOS 14+ on Apple silicon"/></a>
 </p>
 

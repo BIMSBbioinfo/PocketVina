@@ -277,8 +277,10 @@ def test_sdist_tests_skip_what_only_the_repository_has(tmp_path):
     assert (root / "PKG-INFO").is_file() and not (root / "docs").exists() and not (root / "recipe").exists()
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "RATTLER_BUILD")}
     run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_docs.py",
-                          "tests/test_readme.py", "tests/test_recipe.py"], cwd=root, capture_output=True, text=True,
-                         timeout=BUILD_TIMEOUT_S, env=dict(env, PYTHONDONTWRITEBYTECODE="1"))
+                          "tests/test_readme.py", "tests/test_recipe.py",
+                          "tests/test_workspace.py::test_page_links_to_the_feedback_form_in_a_new_tab"],
+                         cwd=root, capture_output=True, text=True, timeout=BUILD_TIMEOUT_S,
+                         env=dict(env, PYTHONDONTWRITEBYTECODE="1"))
     assert run.returncode == 0, run.stdout[-5000:] + run.stderr[-2000:]
     # the skip reasons (-ra in pyproject.toml's addopts)
     assert "an sdist has no docs/" in run.stdout and "an sdist has no recipe/" in run.stdout, run.stdout[-5000:]
