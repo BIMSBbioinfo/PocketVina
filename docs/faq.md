@@ -16,12 +16,47 @@ results folder. This covers `Results`, `show()`, `bust()` and the commands `info
 
 ### How do I resume a run that stopped?
 
-Run the same command or code again. Proteins that are done are skipped, and all others are docked.
+Run the same command or code again with the same settings and ligand list. Proteins that are done are skipped,
+and all others are prepared and docked.
+For newly computed results, PocketVina verifies the structure and supplied pocket CSV contents before skipping.
+Moving identical inputs or changing only gzip metadata is harmless. Older or imported results without stored input
+identity are still skipped, with one warning per invocation that their identity could not be verified.
+
+(receptor-models)=
+### Why am I asked to extract one receptor model?
+
+A PDB or PDBQT file may contain several alternative structures. Extract the model you want into its own file.
+Include every atom in one numbered `MODEL` and `ENDMDL` pair, or omit both markers. PocketVina rejects repeated,
+nested, incomplete or empty model blocks and atoms outside an explicit block. This also applies to gzipped
+files, cached receptors and available inputs when resuming a run. Existing results remain readable.
+
+The rigid engine needs PDBQT records without model markers and with LF line endings. PocketVina prepares
+a temporary copy when a cached or database receptor needs these changes. The source file and the original
+structure stored with Atlas results keep their original contents.
+
+For mmCIF, Open Babel handles the original file. Only model markers retained in its PDB output can be
+checked here. Use a single-model file for this format too.
+
+### I changed a receptor or its supplied pocket centres
+
+Use a new output directory (`--out`) to compute results for the changed inputs. Reusing a completed protein with a
+known different structure, pocket CSV or pocket source stops the run and preserves its committed results.
+`--force` does not bypass this identity check. With the same ligand list, completed proteins are retained even when
+`--force` accepts changed settings. Missing inputs, malformed stored identities and unsupported identity versions
+also stop reuse. Restore the original readable inputs or use a new output directory.
 
 ### The run stops with "... holds another run"
 
-A results folder holds one run with one set of ligands and settings. Use a new `--out` folder, or `--force` to
-replace the run.
+A results directory refuses different settings or ligands without `--force`. That option replaces the run
+definition, but retains completed proteins when the ordered ligand IDs and input SMILES still map to the same
+indexes. Changing a seed with `--force`, for example, leaves those proteins' original results in place. Remaining
+proteins use the new settings, so results can mix settings.
+
+If `--force` changes the ordered ligand IDs or input SMILES, it invalidates completion markers because the ligand
+indexes changed, and requested proteins are docked again. It does not guarantee deletion of every old artifact.
+To recompute **every requested protein** with new settings or changed inputs, use a **new output directory** with
+`--out`. Force does not guarantee full recomputation or cleanup and does not bypass input-identity checks for
+retained completed proteins. See the seed-change example in [Results format](output-format.md).
 
 ### The engine runs out of GPU memory
 

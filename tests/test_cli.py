@@ -33,8 +33,10 @@ from test_pipeline import (
     POCKETS_CSV,
     _alive,
     cropped_receptor,
+    expected_files,
     make_database,
     make_inputs,
+    results_files,
     stub_predict_pockets,
     write_pockets,
 )
@@ -177,6 +179,14 @@ def test_setup_gpu_retries_invalid_vendor_path(tmp_path, monkeypatch):
     assert pv_engine.ocl_vendors_dropped()
 
 
+def test_dock_force_help_documents_retention_and_full_recomputation():
+    text = " ".join(ok(invoke("dock", "--help")).stdout.split())
+    for needle in ("replace the run definition", "Retain completed proteins",
+                   "if ordered ligand IDs and input SMILES are unchanged",
+                   "Use a new output directory to recompute every requested protein"):
+        assert needle in text, needle
+
+
 def test_version_and_usage_errors_exit_with_1():
     from pocketvina import __version__
 
@@ -217,6 +227,7 @@ def test_dock_atlas(tmp_path, example_dir, fake_engine_env, stubs):
     assert f"results: {out}" in result.stdout
     assert "proteins: 1 docked, 0 done before, 0 failed (of 1)" in result.stdout
     assert "highest-affinity poses: 2" in result.stdout
+    assert results_files(out) == expected_files(out, {PID: "pdbqt"})
     params = manifest_params(out)
     assert {k: params[k] for k in ("output_format", "seed", "box_size", "thread", "num_modes", "energy_range",
                                    "top_pockets", "ligands_per_call", "pocket_source")} == dict(
@@ -243,6 +254,45 @@ def test_dock_atlas(tmp_path, example_dir, fake_engine_env, stubs):
     result = ok(invoke("dock", "--proteins", plist, "--ligands", smiles, "--out", out, "--seed", 8, "--force",
                        "--tmp-dir", tmp))
     assert "1 done before" in result.stdout and manifest_params(out)["seed"] == 8
+
+
+def test_dock_input_identity_rejects_changed_structure(tmp_path, example_dir, fake_engine_env, stubs):
+    source = tmp_path / FIXTURE_RECEPTOR.name
+    shutil.copyfile(FIXTURE_RECEPTOR, source)
+    plist, smiles = inputs(tmp_path, example_dir, proteins=[source], ligands=LIGANDS[:1])
+    out = tmp_path / "results"
+    args = ("dock", "--proteins", plist, "--ligands", smiles, "--out", out, "--top-pockets", 1,
+            "--tmp-dir", tmp_path / "tmp")
+    ok(invoke(*args))
+    n_calls = len(fake_engine_env.calls())
+    manifest = out / "manifest" / f"{source.stem}.json"
+    before = manifest.read_bytes()
+    source.write_bytes(source.read_bytes() + b"REMARK changed\n")
+    result = invoke(*args, "--force")
+    assert result.exit_code == 1
+    assert source.stem in result.output and "structure_sha256" in result.output
+    assert "new output directory" in result.output and "--force" not in result.output
+    assert len(fake_engine_env.calls()) == n_calls and manifest.read_bytes() == before
+
+
+@pytest.mark.parametrize("output_format", ["atlas", "files"])
+def test_dock_receptor_models(tmp_path, example_dir, fake_engine_env, monkeypatch, caplog, output_format):
+    source = tmp_path / "ensemble.pdb"
+    source.write_bytes((b"MODEL 1\n" + FIXTURE_RECEPTOR.read_bytes().splitlines(True)[0] + b"ENDMDL\n") * 2)
+    plist, smiles = inputs(tmp_path, example_dir, proteins=[source], ligands=LIGANDS[:1])
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid receptor reached prediction or preparation")
+
+    monkeypatch.setattr(pipeline, "predict_pockets", unexpected)
+    monkeypatch.setattr(pipeline, "_receptor_pdbqt", unexpected)
+    monkeypatch.setattr(pv_main.p2rank, "java_version", unexpected)
+    result = invoke("dock", "--proteins", plist, "--ligands", smiles, "--out", tmp_path / "out",
+                    "--format", output_format, "--tmp-dir", tmp_path / "tmp")
+    assert "extract one receptor model" in result.output + caplog.text
+    assert not fake_engine_env.calls()
+    if output_format == "atlas":
+        assert result.exit_code == cli.EXIT_NOTHING
 
 
 def test_dock_ligands_per_call_zero_docks_all_ligands_of_a_pocket_in_one_call(tmp_path, example_dir,

@@ -458,6 +458,9 @@ def _dock_atlas(pv: PocketVinaGPU, force: bool) -> int:
     try:
         with _user_errors():
             pipeline.run_atlas(pv, force=force)
+    except pipeline.ResumeError as e:
+        # A damaged completion manifest cannot safely supply a run summary.
+        raise CliError(str(e)) from e
     except RuntimeError as e:  # also RunAborted: the engine or P2Rank cannot run; or no ligand could be prepared
         error = _message(e)
         logger.debug("run stopped", exc_info=True)
@@ -580,13 +583,14 @@ proteins done are skipped); 3 nothing docked.
               help="TOML file with these options (see below).")
 @click.option("--force", is_flag=True,
               help="atlas: replace the run definition of a results directory that holds a run with other settings "
-                   "or ligands.")
+                   "or ligands. Retain completed proteins if ordered ligand IDs and input SMILES are unchanged. "
+                   "Use a new output directory to recompute every requested protein.")
 @click.pass_context
 def dock(ctx, **cli_opts):
     """Dock ligands into the P2Rank pockets of proteins.
 
-    The options mirror PocketVinaConfig. The atlas format skips the proteins already in --out, so a stopped run
-    resumes where it was; the effective settings are stored in its MANIFEST.json.
+    The options mirror PocketVinaConfig. Atlas resumes check input fingerprints before skipping
+    completed proteins. MANIFEST.json records the current run settings.
     """
     opts = _dock_options(ctx, cli_opts)
     list_dir = None

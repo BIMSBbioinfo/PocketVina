@@ -18,6 +18,7 @@ stopped run resumes where it was, and several processes may write different prot
 import builtins
 import dataclasses
 import glob
+import gzip
 import hashlib
 import itertools
 import json
@@ -65,9 +66,9 @@ from .main import (  # receptor_pdbqt is in main.py so that the "files" format n
     ligand_chunk_size,
     read_database_list,
     read_protein_list,
-    read_structure,
     receptor_pdbqt,
     structure_kind,
+    validate_receptor_structure,
 )
 from .pdbqt import parse_modes
 
@@ -107,6 +108,10 @@ with open(sys.argv[2], "wb") as f:
 
 class RunAborted(RuntimeError):
     """A problem that stops the whole run (the engine or P2Rank cannot be started), not just one protein."""
+
+
+class ResumeError(RunAborted):
+    """A completed protein cannot be reused with the requested inputs."""
 
 
 class ProteinInput(NamedTuple):
@@ -169,6 +174,69 @@ def _pockets_in_dir(pockets_dir: Optional[str], path: str, pid: str) -> Optional
     return None
 
 
+def _input_sha256(path: str, component: str, *, decompress: bool = False) -> str:
+    """Hash input bytes in chunks, ignoring gzip headers for compressed structures."""
+    digest = hashlib.sha256()
+    try:
+        with (gzip.open if decompress else open)(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except (OSError, EOFError, zlib.error) as e:
+        raise ValueError(f"cannot read {component} input: {e}") from e
+    return digest.hexdigest()
+
+
+def _input_identity(prot: ProteinInput) -> dict:
+    """Versioned source identity, independent of file locations and prepared receptor bytes."""
+    return dict(version=1,
+                structure_sha256=_input_sha256(prot.source_path, "structure",
+                                               decompress=prot.source_path.lower().endswith(".gz")),
+                pocket_source="supplied" if prot.pockets_csv is not None else "predicted",
+                pockets_sha256=(_input_sha256(prot.pockets_csv, "supplied pockets")
+                                if prot.pockets_csv is not None else None))
+
+
+def _identity_changes(saved: dict, current: dict) -> str:
+    return ", ".join(key for key in ("structure_sha256", "pocket_source", "pockets_sha256")
+                     if saved[key] != current[key])
+
+
+def _check_resume_identity(prot: ProteinInput, manifest_path: str) -> bool:
+    """Validate a completed protein before reuse; False means legacy, with no stored identity field."""
+    try:
+        with open(manifest_path) as stream:
+            summary = json.load(stream)["summary"]
+        if not isinstance(summary, dict):
+            raise ValueError("malformed summary")
+        if "input_identity" not in summary:
+            if os.path.exists(prot.source_path):
+                validate_receptor_structure(prot.source_path)
+            return False
+        saved = summary["input_identity"]
+        if not isinstance(saved, dict):
+            raise ValueError("malformed input_identity")
+        if type(saved.get("version")) is not int or saved["version"] != 1:
+            raise ValueError("unsupported or malformed input_identity version")
+        for key in ("structure_sha256", "pockets_sha256"):
+            value = saved.get(key)
+            if key == "pockets_sha256" and saved.get("pocket_source") == "predicted":
+                if key not in saved or value is not None:
+                    raise ValueError("malformed input_identity pockets_sha256")
+            elif not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(f"malformed input_identity {key}")
+        if saved.get("pocket_source") not in ("supplied", "predicted"):
+            raise ValueError("malformed input_identity pocket_source")
+        current = _input_identity(prot)
+        validate_receptor_structure(prot.source_path)
+        changes = _identity_changes(saved, current)
+        if changes:
+            raise ValueError(f"changed {changes}")
+    except (OSError, EOFError, ValueError, KeyError, TypeError, zlib.error) as e:
+        raise ResumeError(f"{prot.protein_id}: cannot reuse completed results: {e}. "
+                         "Use a new output directory for changed inputs.") from e
+    return True
+
+
 def _pdb_from_pdbqt(text: str) -> str:
     """PDB coordinate records of a PDBQT receptor (for P2Rank, which does not read PDBQT).
 
@@ -227,15 +295,20 @@ def predict_pockets(structure, work_dir, p2rank_config: Optional[P2RankConfig] =
     ``p2rank.ensure_p2rank()``, downloaded into the user cache first if there is none. ``RunAborted`` if P2Rank or
     Java cannot be started or the Java is not one P2Rank runs on, ``RuntimeError`` if the prediction fails.
     """
+    source = os.path.abspath(os.fspath(structure))
+    pdbqt = structure_kind(source)[0] == "pdbqt"
+    if pdbqt:
+        coordinates = _pdb_from_pdbqt(receptor_pdbqt(source))
+    else:
+        validate_receptor_structure(source)
     cfg = p2rank_config or P2RankConfig()
     work_dir = os.path.abspath(os.fspath(work_dir))
     out_dir = os.path.join(work_dir, "out")
     os.makedirs(out_dir, exist_ok=True)
-    source = os.path.abspath(os.fspath(structure))
-    if structure_kind(source)[0] == "pdbqt":
+    if pdbqt:
         pdb = os.path.join(work_dir, protein_id_from_path(source) + ".pdb")
         with open(pdb, "w") as f:
-            f.write(_pdb_from_pdbqt(read_structure(source)[1]))
+            f.write(coordinates)
         source = pdb
     # on a Java too old or too new for it P2Rank would be downloaded and started only to stop with a Java or Groovy
     # error: say what to do instead. A Java whose version cannot be read is tried.
@@ -346,33 +419,40 @@ def run_params(pv: PocketVinaGPU, n_ligands: int) -> dict:
 
 # --- ligands -------------------------------------------------------------------------------------------------------
 
-def _stored_ligands(rd: ResultsDir, rows, params: dict, wait: float = 0) -> Optional[pa.Table]:
+def _stored_ligands(rd: ResultsDir, rows, params: dict, wait: float = 0,
+                    tmp_dir: Optional[str] = None, force: bool = False) -> Optional[pa.Table]:
     """The run's ``ligands.parquet`` if the run has these params and was made from the same (name, SMILES) rows."""
     manifest = rd.run_manifest()
     if manifest is None or manifest.get("params") != json.loads(json.dumps(params, sort_keys=True)):
         return None
-    deadline = time.monotonic() + wait
-    while not os.path.isfile(rd.ligands_file):
-        if time.monotonic() >= deadline:
+    # Reuse the verified Arrow table directly. Only older runs need the
+    # canonical file read and a separate comparison against the run digest.
+    table = rd.recover_ligands(manifest, tmp_dir=tmp_dir)
+    legacy = table is None
+    if legacy:
+        deadline = time.monotonic() + wait
+        while not os.path.isfile(rd.ligands_file):
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.5)
+        try:
+            table = tables.to_arrow(pq.read_table(rd.ligands_file, partitioning=None), tables.LIGANDS)
+        except (OSError, ValueError, pa.ArrowException) as e:
+            logger.warning("cannot reuse %s: %s", rd.ligands_file, e)
             return None
-        time.sleep(0.5)
-    try:
-        table = tables.to_arrow(pq.read_table(rd.ligands_file, partitioning=None), tables.LIGANDS)
-    except (OSError, ValueError, pa.ArrowException) as e:
-        logger.warning("cannot reuse %s: %s", rd.ligands_file, e)
-        return None
     if (table.column("ligand_id").to_pylist() != [name for name, _ in rows]
             or table.column("smiles_input").to_pylist() != [smiles for _, smiles in rows]):
         return None
+    if legacy:
+        rd.init_run(params, table, force=force, tmp_dir=tmp_dir)
     return table
 
 
 def _ligand_table(rd: ResultsDir, rows, params: dict, cfg: PocketVinaConfig, force: bool) -> pa.Table:
     """Ligands of the run: read back when resuming (no new preparation, and unseeded preparations stay the same),
     else prepared now; registers the run with ``ResultsDir.init_run``."""
-    stored = _stored_ligands(rd, rows, params)
+    stored = _stored_ligands(rd, rows, params, tmp_dir=cfg.tmp_dir, force=force)
     if stored is not None:
-        rd.init_run(params, stored, force=force, tmp_dir=cfg.tmp_dir)
         return stored
     records = prepare_ligands(rows, method=cfg.ligand_prep, seed=cfg.seed)
     if not any(r.status == "ok" for r in records):
@@ -385,11 +465,11 @@ def _ligand_table(rd: ResultsDir, rows, params: dict, cfg: PocketVinaConfig, for
         rd.init_run(params, table, force=force, tmp_dir=cfg.tmp_dir)
     except ValueError:
         # another process may have started the same run a moment earlier (with an unseeded preparation)
-        stored = None if force else _stored_ligands(rd, rows, params, wait=STORED_LIGANDS_WAIT_S)
+        stored = None if force else _stored_ligands(rd, rows, params, wait=STORED_LIGANDS_WAIT_S,
+                                                   tmp_dir=cfg.tmp_dir)
         if stored is None:
             raise
         logger.info("using the ligands of the run started by another process in %s", rd.path)
-        rd.init_run(params, stored, tmp_dir=cfg.tmp_dir)
         return stored
     return table
 
@@ -1034,6 +1114,7 @@ class _ProteinJob:
     docked: List[Pocket]        # the pockets docked
     notes: List[str]
     receptor_sha256: bytes
+    input_identity: dict
     structure: Tuple[str, str]  # (path in results, staged temp path)
     calls: List[_Call]
     t0: float
@@ -1065,6 +1146,8 @@ def _prepare_protein(pv: PocketVinaGPU, n: int, prot: ProteinInput, lig: _Ligand
     t0 = time.monotonic()
     if not os.path.isfile(prot.source_path):
         raise FileNotFoundError(f"structure not found: {prot.source_path}")
+    input_identity = _input_identity(prot)
+    validate_receptor_structure(prot.source_path)
     pockets_csv = prot.pockets_csv or predict_pockets(prot.source_path, os.path.join(work, "p2rank"),
                                                       cfg.p2rank_config, while_running=while_running)
     p2rank_s = 0.0 if prot.pockets_csv else time.monotonic() - t0
@@ -1095,6 +1178,9 @@ def _prepare_protein(pv: PocketVinaGPU, n: int, prot: ProteinInput, lig: _Ligand
     # pockets of a CSV (given, or the database's) come without points
     sas_file = None if prot.pockets_csv else _stage_sas(pockets_csv, pid, [p.rank for p in docked],
                                                         os.path.join(work, "stage"), cfg.gzip_level)
+    changes = _identity_changes(input_identity, _input_identity(prot))
+    if changes:
+        raise ValueError(f"inputs changed during preparation: {changes}")
     meta = dict(params=params, source=os.path.basename(prot.source_path), structure_file=structure[0],
                 receptor_sha256=receptor_sha256.hex(), ligands_sha256=ligands_sha256)
     writer = ProteinWriter(pid, lig.n, [p.rank for p in docked], K, work, meta, uniprot=prot.uniprot,
@@ -1108,7 +1194,8 @@ def _prepare_protein(pv: PocketVinaGPU, n: int, prot: ProteinInput, lig: _Ligand
         raise
     calls = [_Call(pid, receptor, pocket, batch_no, lig_dir, stems)
              for pocket in docked for batch_no, (lig_dir, stems) in enumerate(batches, 1)]
-    return _ProteinJob(n, prot, work, writer, pockets, docked, notes, receptor_sha256, structure, calls, t0,
+    return _ProteinJob(n, prot, work, writer, pockets, docked, notes, receptor_sha256, input_identity,
+                       structure, calls, t0,
                        pending=len(calls), p2rank_s=p2rank_s, receptor_s=receptor_s, t_docking=time.monotonic(),
                        sas=sas_file)
 
@@ -1145,6 +1232,7 @@ def _finish_protein(pv: PocketVinaGPU, rd: ResultsDir, job: _ProteinJob, lig: _L
         tables.write_table(rows, schema, path)
         staged[rel] = path
     summary = dict(job.writer.summary, status=status, n_pockets=len(job.pockets), n_pockets_docked=len(job.docked),
+                   input_identity=job.input_identity,
                    engine_runs=job.n_runs, engine_runs_failed=job.n_failed,
                    runtime_s=round(time.monotonic() - job.t0, 3), p2rank_s=round(job.p2rank_s, 3),
                    receptor_s=round(job.receptor_s, 3), docking_s=round(time.monotonic() - job.t_docking, 3),
@@ -1172,6 +1260,7 @@ class _Docking:
         self.jobs: Dict[str, _ProteinJob] = {}
         self.total = 0
         self.n_docked = self.n_done_before = 0
+        self._legacy_identity_warned = False
         self.memory: Optional[gpu.MemorySampler] = None  # started with the slots
 
     def run(self, proteins: Sequence[ProteinInput]) -> None:
@@ -1203,6 +1292,12 @@ class _Docking:
         for n, prot in todo:
             pid = prot.protein_id
             if self.rd.is_done(pid):
+                verified = _check_resume_identity(prot, self.rd.protein_manifest_file(pid))
+                if not verified and not self._legacy_identity_warned:
+                    logger.warning("%s: legacy completed results have no input_identity; their input identity "
+                                   "could not be verified. Legacy proteins are skipped without verification "
+                                   "(this warning is shown once per run).", pid)
+                    self._legacy_identity_warned = True
                 self.n_done_before += 1
                 logger.info("%s (%d/%d): already in %s, skipped", pid, n, self.total, self.rd.path)
                 if self.buster is not None:  # skipped there if its PoseBusters results are in place
@@ -1378,6 +1473,17 @@ def run_atlas(pv, force: bool = False) -> str:
     if cfg.ligands_per_call is not None and cfg.batch_size is not None:
         logger.warning("batch_size=%d is ignored: ligands_per_call=%d sets the ligands per engine call",
                        cfg.batch_size, cfg.ligands_per_call)
+    if force:
+        previous = rd.run_manifest()
+        if previous is not None and previous.get("params") != params:
+            # Check retained inputs before replacing the run definition. The
+            # normal skip path checks again in case an input changes meanwhile.
+            if not os.path.isfile(rd.ligands_file):
+                rd.recover_ligands(previous, tmp_dir=cfg.tmp_dir)
+            if rd.lists_ligands([name for name, _ in rows], [smiles for _, smiles in rows]):
+                for prot in proteins:
+                    if rd.is_done(prot.protein_id):
+                        _check_resume_identity(prot, rd.protein_manifest_file(prot.protein_id))
     devices = plan_engine_slots(cfg)
     t0 = time.monotonic()
     tmp_root = resolve_tmp_dir(cfg.tmp_dir)

@@ -7,6 +7,7 @@ OpenBabel needs 15-25 s to turn each example protein into a receptor PDBQT, so m
 atoms (``cropped_receptor``); ``test_receptor_pdbqt_matches_obabel_cli`` checks the conversion itself.
 """
 import dataclasses
+import errno
 import gzip
 import hashlib
 import json
@@ -22,9 +23,11 @@ import tempfile
 import threading
 import time
 import types
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 from rdkit import Chem
 
@@ -36,8 +39,9 @@ from pocketvina.io.posefile import Reader
 from pocketvina.io.results import Results
 from pocketvina.io.tables import read_table
 from pocketvina.io.writer import ResultsDir
-from pocketvina.ligands import find_obabel
+from pocketvina.ligands import LigandRecord, find_obabel
 from pocketvina.main import P2RankConfig, P2RankProcessor, PocketConfig, check_ligand_names, read_protein_list
+from test_io_writer import initialization_files, ligands_df
 
 TESTS_DIR = Path(__file__).resolve().parent
 DATA_DIR = TESTS_DIR / "data"
@@ -153,9 +157,9 @@ def results_files(root) -> set:
     return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
 
 
-def expected_files(proteins: dict) -> set:
+def expected_files(root, proteins: dict) -> set:
     """``proteins``: {protein_id: structure kind ("pdb", "pdbqt")}."""
-    files = {"MANIFEST.json", "tables/ligands.parquet"}
+    files = {"MANIFEST.json", "tables/ligands.parquet"} | initialization_files(root)
     for pid, ext in proteins.items():
         files |= {f.format(p=pid, ext=ext) for f in PER_PROTEIN}
     return files
@@ -241,7 +245,7 @@ def test_atlas_end_to_end_example_proteins(tmp_path, example_dir, fake_engine_en
     path = pipeline.run_atlas(PocketVinaGPU(atlas_config(plist, smiles, out, tmp_base)))
 
     assert path == str(out)
-    assert results_files(out) == expected_files({p: "pdb" for p in EXAMPLE_PROTEINS})
+    assert results_files(out) == expected_files(out, {p: "pdb" for p in EXAMPLE_PROTEINS})
     assert os.listdir(tmp_base) == []  # the run's temp folder is gone
     assert [os.path.basename(s) for s in stubs] == ["1fbl.pdb", "2W83.pdb"]
 
@@ -279,7 +283,7 @@ def test_atlas_keeps_p2rank_sas_points(tmp_path, example_dir, fake_engine_env, s
     plist, smiles = make_inputs(tmp_path, example_dir, ligands=("molecule1",))
     out = tmp_path / "results"
     pipeline.run_atlas(PocketVinaGPU(atlas_config(plist, smiles, out, tmp_path / "tmp")))
-    assert results_files(out) == (expected_files({p: "pdb" for p in EXAMPLE_PROTEINS})
+    assert results_files(out) == (expected_files(out, {p: "pdb" for p in EXAMPLE_PROTEINS})
                                   | {f"sas/{p}.json.gz" for p in EXAMPLE_PROTEINS})
     assert os.listdir(tmp_path / "tmp") == []
     points = sas.read_points(POINTS_FILE)
@@ -339,7 +343,7 @@ def test_atlas_file_count_per_protein(tmp_path, example_dir, fake_engine_env, st
 
     files = results_files(out)
     pids = {"1fbl": "pdb", "AF-Q96LA5-F1-model_v4": "pdbqt"}
-    assert files == expected_files(pids)
+    assert files == expected_files(out, pids)
     for pid in pids:
         assert len([f for f in files if Path(f).name.startswith(pid + ".")]) == 8
 
@@ -472,7 +476,7 @@ def test_atlas_pocket_slots(tmp_path, example_dir, fake_engine_env, stubs, monke
     assert len(read_table(out / "tables" / "pairs" / f"{pid}.parquet")) == 0
     with Reader(out / "poses" / f"{pid}.poses") as r:
         assert (r.N, r.K) == (2, 2)
-    assert results_files(out) == expected_files({pid: "pdbqt"})
+    assert results_files(out) == expected_files(out, {pid: "pdbqt"})
 
 
 def test_htvs_mode_docks_five_pockets(tmp_path, example_dir, fake_engine_env, stubs):
@@ -483,7 +487,304 @@ def test_htvs_mode_docks_five_pockets(tmp_path, example_dir, fake_engine_env, st
     assert pv.execute_docking() == str(out)
     assert len(fake_engine_env.calls()) == 5
     assert json.loads((out / "MANIFEST.json").read_text())["params"]["top_pockets"] == 5
-    assert results_files(out) == expected_files({"AF-Q96LA5-F1-model_v4": "pdbqt"})  # no log files, no proteins/
+    assert results_files(out) == expected_files(out, {"AF-Q96LA5-F1-model_v4": "pdbqt"})  # no log files, no proteins/
+
+
+def test_input_identity_content_and_pocket_source(tmp_path):
+    source = tmp_path / "protein.pdb"
+    source.write_bytes(b"structure\n")
+    moved = tmp_path / "moved" / source.name
+    moved.parent.mkdir()
+    shutil.copyfile(source, moved)
+    csv = tmp_path / "pockets.csv"
+    csv.write_bytes(b"centers\n")
+    prot = pipeline.ProteinInput("protein", str(source), None, None)
+    predicted = pipeline._input_identity(prot)
+    assert predicted == dict(version=1, structure_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+                             pocket_source="predicted", pockets_sha256=None)
+    assert pipeline._input_identity(prot._replace(source_path=str(moved))) == predicted
+    source.write_bytes(b"changed structure\n")
+    assert pipeline._input_identity(prot)["structure_sha256"] != predicted["structure_sha256"]
+    supplied = prot._replace(pockets_csv=str(csv))
+    identity = pipeline._input_identity(supplied)
+    assert identity["pocket_source"] == "supplied"
+    assert identity["pockets_sha256"] == hashlib.sha256(csv.read_bytes()).hexdigest()
+    csv.write_bytes(b"changed centers\n")
+    assert pipeline._input_identity(supplied)["pockets_sha256"] != identity["pockets_sha256"]
+
+
+def test_input_identity_gzip_metadata_only(tmp_path):
+    prot = pipeline.ProteinInput("protein", str(tmp_path / "protein.pdb.gz"), None, None)
+    identities = []
+    compressed = []
+    for stamp, name in ((1, "original.pdb"), (2, "other.pdb")):
+        with open(prot.source_path, "wb") as raw:
+            with gzip.GzipFile(filename=name, fileobj=raw, mode="wb", mtime=stamp) as stream:
+                stream.write(b"structure\n")
+        compressed.append(Path(prot.source_path).read_bytes())
+        identities.append(pipeline._input_identity(prot))
+    assert compressed[0] != compressed[1]
+    assert identities[0] == identities[1]
+    assert identities[0]["structure_sha256"] == hashlib.sha256(b"structure\n").hexdigest()
+
+
+@pytest.mark.parametrize("supplied", [False, True])
+@pytest.mark.parametrize("n_pockets", [0, 1])
+def test_input_identity_committed(tmp_path, example_dir, fake_engine_env, stubs, monkeypatch, supplied,
+                                  n_pockets):
+    source = tmp_path / FIXTURE_RECEPTOR.name
+    shutil.copyfile(FIXTURE_RECEPTOR, source)
+    plist, smiles = make_inputs(tmp_path, example_dir, ligands=("molecule1",), proteins=[source])
+    pockets = tmp_path / "pockets"
+    pockets.mkdir()
+    csv = pockets / f"{source.stem}.csv"
+    write_pockets(csv, n_pockets)
+    monkeypatch.setattr(pipeline, "predict_pockets", stub_predict_pockets(n_pockets))
+    out = tmp_path / "results"
+    cfg = atlas_config(plist, smiles, out, tmp_path / "tmp", top_pockets=1,
+                       pockets_dir=str(pockets) if supplied else None)
+    pipeline.run_atlas(cfg)
+    summary = json.loads((out / "manifest" / f"{source.stem}.json").read_text())["summary"]
+    assert summary["input_identity"] == dict(
+        version=1, structure_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        pocket_source="supplied" if supplied else "predicted",
+        pockets_sha256=hashlib.sha256(csv.read_bytes()).hexdigest() if supplied else None)
+    assert summary["status"] == ("ok" if n_pockets else "no_pockets")
+
+
+@pytest.mark.parametrize("component", ["structure", "pockets"])
+def test_input_identity_changes_during_preparation(tmp_path, example_dir, fake_engine_env, stubs, monkeypatch,
+                                                  component):
+    source = tmp_path / FIXTURE_RECEPTOR.name
+    shutil.copyfile(FIXTURE_RECEPTOR, source)
+    plist, smiles = make_inputs(tmp_path, example_dir, ligands=("molecule1",), proteins=[source])
+    pockets = tmp_path / "pockets"
+    pockets.mkdir()
+    csv = pockets / f"{source.stem}.csv"
+    write_pockets(csv, 1)
+    stage = pipeline._stage_structure
+
+    def changing_stage(*args, **kw):
+        result = stage(*args, **kw)
+        path = source if component == "structure" else csv
+        path.write_bytes(path.read_bytes() + b"\n")
+        return result
+
+    monkeypatch.setattr(pipeline, "_stage_structure", changing_stage)
+    out = tmp_path / "results"
+    pv = PocketVinaGPU(atlas_config(plist, smiles, out, tmp_path / "tmp", pockets_dir=str(pockets)))
+    pipeline.run_atlas(pv)
+    assert "inputs changed during preparation" in pv.failed_proteins[source.stem]
+    assert component in pv.failed_proteins[source.stem]
+    assert not ResultsDir(out).is_done(source.stem)
+    assert not fake_engine_env.calls()
+    assert os.listdir(tmp_path / "tmp") == []
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_input_identity_rejects_changed_structure(tmp_path, example_dir, fake_engine_env, stubs, moved):
+    source = tmp_path / FIXTURE_RECEPTOR.name
+    shutil.copyfile(FIXTURE_RECEPTOR, source)
+    plist, smiles = make_inputs(tmp_path, example_dir, ligands=("molecule1",), proteins=[source])
+    out = tmp_path / "results"
+    cfg = atlas_config(plist, smiles, out, tmp_path / "tmp", top_pockets=1)
+    pipeline.run_atlas(cfg)
+    before = {f: (out / f).read_bytes() for f in results_files(out)}
+    calls = len(fake_engine_env.calls())
+    if moved:
+        replacement = tmp_path / "other" / source.name
+        replacement.parent.mkdir()
+        shutil.copyfile(source, replacement)
+        source = replacement
+        plist.write_text(f"{source}\n")
+    source.write_bytes(source.read_bytes() + b"REMARK changed input\n")
+    with pytest.raises(pipeline.RunAborted, match="structure"):
+        pipeline.run_atlas(cfg)
+    assert len(fake_engine_env.calls()) == calls
+    assert {f: (out / f).read_bytes() for f in results_files(out)} == before
+
+
+@pytest.fixture
+def input_identity_run(tmp_path, example_dir, fake_engine_env, stubs):
+    source = tmp_path / FIXTURE_RECEPTOR.name
+    shutil.copyfile(FIXTURE_RECEPTOR, source)
+    plist, smiles = make_inputs(tmp_path, example_dir, ligands=("molecule1",), proteins=[source])
+    pockets = tmp_path / "pockets"
+    pockets.mkdir()
+    csv = pockets / f"{source.stem}.csv"
+    write_pockets(csv, 1)
+    cfg = atlas_config(plist, smiles, tmp_path / "results", tmp_path / "tmp", top_pockets=1,
+                       pockets_dir=str(pockets))
+    pipeline.run_atlas(cfg)
+    return cfg, source, csv
+
+
+@pytest.mark.parametrize("change,component", [
+    ("structure", "structure_sha256"), ("pockets", "pockets_sha256"),
+    ("missing_structure", "structure"), ("missing_pockets", "pocket_source"),
+    ("predicted", "pocket_source"),
+])
+@pytest.mark.parametrize("force", [False, True])
+def test_input_identity_resume_rejects_changes(input_identity_run, fake_engine_env, stubs, change, component,
+                                              force):
+    cfg, source, csv = input_identity_run
+    out = Path(cfg.output_dir)
+    if change in ("structure", "pockets"):
+        path = source if change == "structure" else csv
+        path.write_bytes(path.read_bytes() + b"\n")
+    elif change == "missing_structure":
+        source.unlink()
+    elif change == "missing_pockets":
+        csv.unlink()
+    else:
+        # Keep the run-level pockets directory setting, but select predicted pockets for this protein.
+        csv.rename(csv.with_suffix(".unused"))
+    before = {f: (out / f).read_bytes() for f in results_files(out)}
+    n_calls, n_predictions = len(fake_engine_env.calls()), len(stubs)
+    with pytest.raises(pipeline.RunAborted) as error:
+        pipeline.run_atlas(cfg, force=force)
+    message = str(error.value)
+    assert source.stem in message and component in message and "new output directory" in message
+    assert "--force" not in message
+    assert len(fake_engine_env.calls()) == n_calls and len(stubs) == n_predictions
+    assert {f: (out / f).read_bytes() for f in results_files(out)} == before
+    assert os.listdir(cfg.tmp_dir) == []
+
+
+def test_input_identity_predicted_to_supplied(tmp_path, example_dir, fake_engine_env, stubs):
+    source = tmp_path / FIXTURE_RECEPTOR.name
+    shutil.copyfile(FIXTURE_RECEPTOR, source)
+    plist, smiles = make_inputs(tmp_path, example_dir, ligands=("molecule1",), proteins=[source])
+    pockets = tmp_path / "pockets"
+    pockets.mkdir()
+    cfg = atlas_config(plist, smiles, tmp_path / "results", tmp_path / "tmp", top_pockets=1,
+                       pockets_dir=str(pockets))
+    pipeline.run_atlas(cfg)
+    before = len(fake_engine_env.calls()), len(stubs)
+    write_pockets(pockets / f"{source.stem}.csv", 1)
+    with pytest.raises(pipeline.RunAborted, match="pocket_source"):
+        pipeline.run_atlas(cfg)
+    assert (len(fake_engine_env.calls()), len(stubs)) == before
+
+
+def test_input_identity_resume_moved_content(input_identity_run, fake_engine_env, stubs, monkeypatch, tmp_path):
+    cfg, source, csv = input_identity_run
+    moved = tmp_path / "moved" / source.name
+    moved.parent.mkdir()
+    shutil.copyfile(source, moved)
+    Path(cfg.protein_paths).write_text(f"{moved}\n")
+    out = Path(cfg.output_dir)
+    before = {f: (out / f).read_bytes() for f in results_files(out)}
+    n_calls, n_predictions = len(fake_engine_env.calls()), len(stubs)
+    prepare_ligands = pipeline.prepare_ligands
+
+    def no_preparation(*args, **kw):
+        pytest.fail("resume prepared ligands or receptor again")
+
+    monkeypatch.setattr(pipeline, "prepare_ligands", no_preparation)
+    monkeypatch.setattr(pipeline, "receptor_pdbqt", no_preparation)
+    pipeline.run_atlas(cfg)
+    assert len(fake_engine_env.calls()) == n_calls and len(stubs) == n_predictions
+    assert {f: (out / f).read_bytes() for f in results_files(out)} == before
+    # The supplied CSV may move too; --force accepts the changed run-level directory setting.
+    csv.rename(moved.parent / csv.name)
+    # Existing forced settings changes prepare ligands again, while retaining completed proteins.
+    monkeypatch.setattr(pipeline, "prepare_ligands", prepare_ligands)
+    pipeline.run_atlas(dataclasses.replace(cfg, pockets_dir=str(moved.parent)), force=True)
+    assert len(fake_engine_env.calls()) == n_calls and len(stubs) == n_predictions
+    assert {f: (out / f).read_bytes() for f in before if f != "MANIFEST.json"} == {
+        f: data for f, data in before.items() if f != "MANIFEST.json"}
+
+
+def test_input_identity_resume_gzip_metadata(tmp_path, example_dir, fake_engine_env, stubs):
+    source = tmp_path / f"{FIXTURE_RECEPTOR.name}.gz"
+    raw = FIXTURE_RECEPTOR.read_bytes()
+    source.write_bytes(gzip.compress(raw, mtime=1))
+    plist, smiles = make_inputs(tmp_path, example_dir, ligands=("molecule1",), proteins=[source])
+    cfg = atlas_config(plist, smiles, tmp_path / "results", tmp_path / "tmp", top_pockets=1)
+    pipeline.run_atlas(cfg)
+    out = Path(cfg.output_dir)
+    before = {f: (out / f).read_bytes() for f in results_files(out)}
+    n_calls, n_predictions = len(fake_engine_env.calls()), len(stubs)
+    source.write_bytes(gzip.compress(raw, mtime=2))
+    pipeline.run_atlas(cfg)
+    assert len(fake_engine_env.calls()) == n_calls and len(stubs) == n_predictions
+    assert {f: (out / f).read_bytes() for f in results_files(out)} == before
+
+
+@pytest.mark.parametrize("invalid", [None, {}, [], "invalid", {"version": 2}, {"version": True},
+                                    {"structure_sha256": "wrong"}, {"pockets_sha256": None},
+                                    {"pocket_source": "unknown"}, {"pockets_sha256": "wrong"}])
+def test_input_identity_invalid_saved_metadata(input_identity_run, fake_engine_env, invalid):
+    cfg, source, _ = input_identity_run
+    out = Path(cfg.output_dir)
+    manifest = out / "manifest" / f"{source.stem}.json"
+    saved = json.loads(manifest.read_text())
+    identity = saved["summary"]["input_identity"]
+    saved["summary"]["input_identity"] = dict(identity, **invalid) if isinstance(invalid, dict) and invalid else invalid
+    manifest.write_text(json.dumps(saved))
+    before = {f: (out / f).read_bytes() for f in results_files(out)}
+    n_calls = len(fake_engine_env.calls())
+    with pytest.raises(pipeline.RunAborted, match="input_identity"):
+        pipeline.run_atlas(cfg)
+    assert len(fake_engine_env.calls()) == n_calls
+    assert {f: (out / f).read_bytes() for f in results_files(out)} == before
+
+
+def test_input_identity_legacy_warning_once(tmp_path, example_dir, fake_engine_env, stubs, caplog):
+    sources = [tmp_path / f"legacy{i}.pdbqt" for i in range(2)]
+    for source in sources:
+        shutil.copyfile(FIXTURE_RECEPTOR, source)
+    plist, smiles = make_inputs(tmp_path, example_dir, ligands=("molecule1",), proteins=sources)
+    cfg = atlas_config(plist, smiles, tmp_path / "results", tmp_path / "tmp", top_pockets=1)
+    pipeline.run_atlas(cfg)
+    out = Path(cfg.output_dir)
+    for source in sources:
+        manifest = out / "manifest" / f"{source.stem}.json"
+        saved = json.loads(manifest.read_text())
+        del saved["summary"]["input_identity"]
+        manifest.write_text(json.dumps(saved))
+        source.unlink()  # Legacy identity cannot be checked, even when today's source is unavailable.
+    before = {f: (out / f).read_bytes() for f in results_files(out)}
+    n_calls = len(fake_engine_env.calls())
+    for _ in range(2):
+        caplog.clear()
+        pipeline.run_atlas(cfg)
+        warnings = [r.message for r in caplog.records if "could not be verified" in r.message]
+        assert len(warnings) == 1 and "legacy" in warnings[0]
+    assert len(fake_engine_env.calls()) == n_calls
+    assert {f: (out / f).read_bytes() for f in results_files(out)} == before
+
+
+def test_input_identity_abort_cancels_earlier_engine(input_identity_run, fake_engine_env, monkeypatch, tmp_path):
+    cfg, source, _ = input_identity_run
+    other = tmp_path / "queued.pdbqt"
+    shutil.copyfile(source, other)
+    source.write_bytes(source.read_bytes() + b"REMARK changed\n")
+    Path(cfg.protein_paths).write_text(f"{other}\n{source}\n")
+    wait_dir = tmp_path / "engine_wait"
+    wait_dir.mkdir()
+    monkeypatch.setenv("POCKETVINA_FAKE_ENGINE_WAIT_FOR", str(wait_dir))
+    check = pipeline._check_resume_identity
+    started = []
+
+    def wait_then_check(*args):
+        deadline = time.monotonic() + 15
+        while not list(wait_dir.glob("started-*")) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        started.extend(int(p.name.split("-")[1]) for p in wait_dir.glob("started-*"))
+        assert started, "the earlier protein's engine never started"
+        return check(*args)
+
+    monkeypatch.setattr(pipeline, "_check_resume_identity", wait_then_check)
+    out = Path(cfg.output_dir)
+    before = {f: (out / f).read_bytes() for f in results_files(out)}
+    with pytest.raises(pipeline.RunAborted, match="structure_sha256"):
+        pipeline.run_atlas(cfg)
+    assert started and all(not _alive(pid) for pid in started)
+    assert {f: (out / f).read_bytes() for f in results_files(out)} == before
+    assert os.listdir(cfg.tmp_dir) == []
+    assert not any(t.name.startswith("pocketvina-") for t in threading.enumerate())
 
 
 def test_atlas_rerun_skips_done_proteins_and_ligand_preparation(tmp_path, example_dir, fake_engine_env, stubs,
@@ -502,6 +803,205 @@ def test_atlas_rerun_skips_done_proteins_and_ligand_preparation(tmp_path, exampl
     assert len(fake_engine_env.calls()) == n_calls
     assert {f: (out / f).read_bytes() for f in results_files(out)} == before
     assert os.listdir(tmp_path / "tmp") == []
+
+
+def test_initialization_pipeline_recovers_exact_preparation(tmp_path, monkeypatch):
+    from pocketvina.io import writer
+
+    rd = ResultsDir(tmp_path / "results")
+    cfg = types.SimpleNamespace(tmp_dir=str(tmp_path / "tmp"), ligand_prep="standard", seed=None)
+    rows = [("molecule2", "C"), ("molecule5", "CC"), ("molecule10", "CCC")]
+    first = ligands_df(pdbqt="ATOM first coordinates")
+    second = ligands_df(pdbqt="ATOM second coordinates")
+    real_place = writer.atomic_place
+
+    def interrupted(src, dst):
+        if dst == rd.ligands_file:
+            raise RuntimeError("initialization interrupted")
+        return real_place(src, dst)
+
+    monkeypatch.setattr(writer, "atomic_place", interrupted)
+    with pytest.raises(RuntimeError, match="initialization interrupted"):
+        rd.init_run({}, first, tmp_dir=cfg.tmp_dir)
+    monkeypatch.setattr(writer, "atomic_place", real_place)
+    monkeypatch.setattr(pipeline, "prepare_ligands", lambda *a, **kw: [
+        LigandRecord(**row) for row in second.to_dict("records")])
+    monkeypatch.setattr(pipeline, "STORED_LIGANDS_WAIT_S", 0)
+    actual = pipeline._ligand_table(rd, rows, {}, cfg, False)
+    assert actual.equals(tables.to_arrow(first, tables.LIGANDS))
+
+
+@pytest.mark.parametrize("lookup", ["initial", "fallback"])
+@pytest.mark.parametrize("explicit", [True, False], ids=["configured", "environment"])
+def test_initialization_pipeline_recovery_scratch(tmp_path, monkeypatch, lookup, explicit):
+    from pocketvina.io import writer
+
+    rd = ResultsDir(tmp_path / "results")
+    first = ligands_df(pdbqt="ATOM elected")
+    rd.init_run({}, first)
+    expected = Path(rd.ligands_file).read_bytes()
+    Path(rd.ligands_file).unlink()
+    configured, environment = tmp_path / "configured-tmp", tmp_path / "environment-tmp"
+    configured.mkdir()
+    environment.mkdir()
+    monkeypatch.setenv("POCKETVINA_TMPDIR", str(environment))
+    cfg = types.SimpleNamespace(tmp_dir=str(configured) if explicit else None, ligand_prep="standard", seed=None)
+    sources, lookups = [], []
+    real_place, real_stored, real_init = writer.atomic_place, pipeline._stored_ligands, rd.init_run
+
+    def place(src, dst):
+        assert dst == rd.ligands_file
+        sources.append(Path(src))
+        if explicit and Path(src).parent.parent != configured:
+            raise OSError(errno.ENOSPC, "wrong scratch is full")
+        return real_place(src, dst)
+
+    def stored(*args, **kw):
+        lookups.append(kw.get("wait", 0))
+        if lookup == "fallback" and len(lookups) == 1:
+            return None  # another starter has not elected its definition yet
+        return real_stored(*args, **kw)
+
+    def init(*args, **kw):
+        if lookup == "fallback" and len(lookups) == 1:
+            raise ValueError("another process elected different conformers")
+        return real_init(*args, **kw)
+
+    def prepare(*args, **kw):
+        assert lookup == "fallback", "recovery prepared new conformers"
+        return [LigandRecord(**row) for row in ligands_df(pdbqt="ATOM other").to_dict("records")]
+
+    monkeypatch.setattr(writer, "atomic_place", place)
+    monkeypatch.setattr(pipeline, "_stored_ligands", stored)
+    monkeypatch.setattr(rd, "init_run", init)
+    monkeypatch.setattr(pipeline, "prepare_ligands", prepare)
+    rows = list(zip(first.ligand_id, first.smiles_input, strict=True))
+    actual = pipeline._ligand_table(rd, rows, {}, cfg, False)
+    assert actual.equals(tables.to_arrow(first, tables.LIGANDS))
+    assert Path(rd.ligands_file).read_bytes() == expected
+    assert lookups == ([0] if lookup == "initial" else [0, pipeline.STORED_LIGANDS_WAIT_S])
+    assert len(sources) == 1 and sources[0].parent.parent == (configured if explicit else environment)
+    assert list(configured.iterdir()) == list(environment.iterdir()) == []
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+@pytest.mark.parametrize("stop_owner", [True, False])
+def test_initialization_concurrent_distinct_conformers(tmp_path, monkeypatch, hard_links, stop_owner):
+    from pocketvina.io import writer
+
+    rd = ResultsDir(tmp_path / "results")
+    cfg = types.SimpleNamespace(tmp_dir=str(tmp_path / "tmp"), ligand_prep="standard", seed=None)
+    rows = [("molecule2", "C"), ("molecule5", "CC"), ("molecule10", "CCC")]
+    barrier, lock = threading.Barrier(6), threading.Lock()
+    preparations, winners = [], []
+    real_elect = writer._create_exclusive
+
+    def prepare(*args, **kw):
+        with lock:
+            index = len(preparations)
+            table = ligands_df(pdbqt=f"ATOM coordinates {index}")
+            preparations.append(table)
+        barrier.wait(timeout=30)
+        return [LigandRecord(**row) for row in table.to_dict("records")]
+
+    def elect(path, manifest):
+        elected = real_elect(path, manifest)
+        if elected:
+            winners.append(manifest)
+            if stop_owner:
+                raise RuntimeError("owner stopped after election")
+        return elected
+
+    def no_link(*args):
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    def no_wait(*args):
+        pytest.fail("snapshot recovery waited for an absent owner")
+
+    monkeypatch.setattr(pipeline, "prepare_ligands", prepare)
+    monkeypatch.setattr(writer, "_create_exclusive", elect)
+    if hard_links:
+        monkeypatch.setattr(pipeline.time, "sleep", no_wait)
+    if not hard_links:
+        monkeypatch.setattr(os, "link", no_link)
+
+    def start(_):
+        try:
+            return pipeline._ligand_table(rd, rows, {}, cfg, False)
+        except RuntimeError as e:
+            assert str(e) == "owner stopped after election"
+            return None
+
+    with ThreadPoolExecutor(6) as pool:
+        results = list(pool.map(start, range(6)))
+    assert len(winners) == 1 and len(preparations) == 6
+    assert len({writer.ligands_sha256(t) for t in preparations}) == 6
+    assert sum(t is None for t in results) == int(stop_owner)
+    winner = rd.run_manifest()
+    for table in results:
+        if table is not None:
+            assert writer.ligands_sha256(table) == winner["ligands_sha256"]
+    assert rd.run_manifest() == winners[0]
+    elected = initialization_files(rd.path)
+    candidates = set()
+    for path in Path(rd.path, "initialization").iterdir():
+        assert path.suffix == ".parquet" and pq.read_schema(path).equals(tables.LIGANDS)
+        digest = writer.ligands_sha256(read_table(path))
+        assert digest in {writer.ligands_sha256(t) for t in preparations}
+        assert path.name.startswith("ligands-" + digest + "-")
+        candidates.add(path.relative_to(rd.path).as_posix())
+    assert elected <= candidates
+    assert results_files(rd.path) == {"MANIFEST.json", "tables/ligands.parquet"} | candidates
+    assert not list(Path(cfg.tmp_dir).iterdir())
+
+
+def test_initialization_recovery_forbids_preparation_and_wait(tmp_path, monkeypatch):
+    rd = ResultsDir(tmp_path / "results")
+    first = ligands_df(pdbqt="ATOM elected")
+    rd.init_run({}, first)
+    before = Path(rd.manifest_file).read_bytes()
+    canonical = Path(rd.ligands_file).read_bytes()
+    Path(rd.ligands_file).unlink()
+
+    def forbidden(*args, **kw):
+        pytest.fail("recovery prepared or waited")
+
+    monkeypatch.setattr(pipeline, "prepare_ligands", forbidden)
+    monkeypatch.setattr(pipeline.time, "sleep", forbidden)
+    rows = list(zip(first.ligand_id, first.smiles_input, strict=True))
+    cfg = types.SimpleNamespace(tmp_dir=str(tmp_path / "tmp"))
+    table = pipeline._ligand_table(rd, rows, {}, cfg, False)
+    assert table.equals(tables.to_arrow(first, tables.LIGANDS))
+    assert Path(rd.ligands_file).read_bytes() == canonical
+    assert Path(rd.manifest_file).read_bytes() == before
+    assert pipeline._stored_ligands(rd, [("changed", "C")], {}) is None
+    assert pipeline._stored_ligands(rd, rows, {"seed": 7}) is None
+
+
+@pytest.mark.parametrize("change", ["names", "smiles", "params"])
+def test_initialization_rejects_changed_raw_inputs(tmp_path, monkeypatch, change):
+    rd = ResultsDir(tmp_path / "results")
+    first = ligands_df(pdbqt="ATOM elected")
+    rd.init_run({}, first)
+    manifest = Path(rd.manifest_file).read_bytes()
+    Path(rd.ligands_file).unlink()
+    second = first.copy()
+    params = {}
+    if change == "names":
+        second.loc[0, "ligand_id"] = "changed"
+    elif change == "smiles":
+        second.loc[0, "smiles_input"] = "N"
+    else:
+        params = {"seed": 7}
+    rows = list(zip(second.ligand_id, second.smiles_input, strict=True))
+    cfg = types.SimpleNamespace(tmp_dir=str(tmp_path / "tmp"), ligand_prep="standard", seed=None)
+    monkeypatch.setattr(pipeline, "prepare_ligands", lambda *a, **kw: [
+        LigandRecord(**row) for row in second.to_dict("records")])
+    monkeypatch.setattr(pipeline, "STORED_LIGANDS_WAIT_S", 0)
+    with pytest.raises(ValueError, match="other params" if change == "params" else "other ligands"):
+        pipeline._ligand_table(rd, rows, params, cfg, False)
+    assert Path(rd.manifest_file).read_bytes() == manifest
+    assert read_table(rd.ligands_file).pdbqt.tolist() == first.pdbqt.tolist()
 
 
 def test_atlas_resume_keeps_stored_ligands(tmp_path, example_dir, fake_engine_env, stubs, monkeypatch):
@@ -585,7 +1085,35 @@ def kill_on(n):
     if count[0] == n:
         os.kill(os.getpid(), signal.SIGKILL)
 
-if event == "after_commit":
+if event == "initialization":
+    from pocketvina.io import writer
+    place = writer.atomic_place
+    def killing_place(src, dst):
+        if dst == rd.ligands_file:
+            kill_on(at)
+        return place(src, dst)
+    writer.atomic_place = killing_place
+elif event.startswith("force_"):
+    from pocketvina.io import writer
+    place, unlink, write = writer.atomic_place, os.unlink, writer._write_json
+    def killing_place(src, dst):
+        if (event == "force_before_snapshot" and "initialization" in dst
+                or event == "force_before_canonical" and dst == rd.ligands_file):
+            kill_on(at)
+        return place(src, dst)
+    def killing_unlink(path, *a, **kw):
+        if path == rd.ligands_file and event == "force_after_snapshot":
+            kill_on(at)
+        result = unlink(path, *a, **kw)
+        if path == rd.ligands_file and event == "force_after_unlink":
+            kill_on(at)
+        return result
+    def killing_write(path, manifest):
+        write(path, manifest)
+        if event == "force_after_definition":
+            kill_on(at)
+    writer.atomic_place, os.unlink, writer._write_json = killing_place, killing_unlink, killing_write
+elif event == "after_commit":
     commit = ResultsDir.commit
     def killing_commit(self, *a, **kw):
         manifest = commit(self, *a, **kw)
@@ -608,19 +1136,21 @@ else:
         kill_on(at)
         return run_engine(*a, **kw)
     pipeline.run_engine = killing_run_engine
-pipeline.run_atlas(PocketVinaGPU(PocketVinaConfig(**args["config"])))
+pipeline.run_atlas(PocketVinaGPU(PocketVinaConfig(**args["config"])), force=args.get("force", False))
 """
 
 
-def run_and_kill(tmp_path, config: dict, kill, hold_after=2):
+def run_and_kill(tmp_path, config: dict, kill, hold_after=2, force=False):
     """Run ``config`` in a driver process that SIGKILLs itself at ``kill`` = ("after_commit", n): right after the
     n-th commit (engine calls after the first ``hold_after`` wait for it, so that none of the protein prepared ahead
-    runs), or ("engine_call", n): when the n-th engine call starts (once a protein is committed)."""
+    runs), ("engine_call", n): when the n-th engine call starts (once a protein is committed), or
+    ("initialization", 1): after election, before canonical ligand placement.
+    With force=True, force_* events interrupt snapshot publication, canonical removal or definition publication."""
     driver = tmp_path / "driver.py"
     driver.write_text(DRIVER.format(tests_dir=str(TESTS_DIR)))
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [str(REPO_ROOT), os.environ.get("PYTHONPATH")])))
     proc = subprocess.run([sys.executable, str(driver), json.dumps(dict(config=config, kill=kill,
-                                                                         hold_after=hold_after))],
+                                                                         hold_after=hold_after, force=force))],
                           env=env, cwd=str(tmp_path), capture_output=True, text=True, timeout=600)
     assert proc.returncode == -signal.SIGKILL, proc.stdout[-3000:] + proc.stderr[-3000:]
 
@@ -649,7 +1179,7 @@ def test_atlas_resume_after_crash(tmp_path, example_dir, fake_engine_env, stubs,
     assert len(new_calls) == 2 and calls_for(new_calls, second) == new_calls  # the first protein is not redone
     assert rd.done_proteins() == {first, second}
     assert {f: (out / f).read_bytes() for f in results_files(out) if first in f} == first_files
-    assert results_files(out) == expected_files({p: "pdb" for p in EXAMPLE_PROTEINS})
+    assert results_files(out) == expected_files(out, {p: "pdb" for p in EXAMPLE_PROTEINS})
 
     # same results as a run that was not interrupted
     ref = tmp_path / "reference"
@@ -661,6 +1191,83 @@ def test_atlas_resume_after_crash(tmp_path, example_dir, fake_engine_env, stubs,
                                           read_table(ref / "tables" / table / f"{p}.parquet"))
         runs = [read_table(d / "tables" / "pocket_runs" / f"{p}.parquet").drop(columns="runtime_s") for d in (out, ref)]
         pd.testing.assert_frame_equal(*runs)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="needs SIGKILL")
+def test_initialization_resume_after_owner_killed(tmp_path, example_dir, fake_engine_env, stubs, monkeypatch):
+    plist, smiles = make_inputs(tmp_path, example_dir, proteins=[FIXTURE_RECEPTOR], ligands=("molecule1",))
+    out = tmp_path / "results"
+    config = dict(protein_paths=str(plist), smiles_file=str(smiles), output_dir=str(out), output_format="atlas",
+                  tmp_dir=str(tmp_path / "tmp"), top_pockets=1, seed=None)
+    run_and_kill(tmp_path, config, ("initialization", 1))
+    rd = ResultsDir(out)
+    manifest = Path(rd.manifest_file).read_bytes()
+    ref = rd.run_manifest()["initial_ligands"]
+    snapshot = (out / ref["path"]).read_bytes()
+    assert not Path(rd.ligands_file).exists() and not rd.done_proteins()
+
+    def forbidden(*args, **kw):
+        pytest.fail("resume prepared new coordinates after killing the owner")
+
+    monkeypatch.setattr(pipeline, "prepare_ligands", forbidden)
+    pipeline.run_atlas(PocketVinaConfig(**config))
+    assert Path(rd.ligands_file).read_bytes() == snapshot
+    assert Path(rd.manifest_file).read_bytes() == manifest
+    assert results_files(out) == expected_files(out, {FIXTURE_RECEPTOR.stem: "pdbqt"})
+    assert rd.verify(FIXTURE_RECEPTOR.stem) == []
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="needs SIGKILL")
+@pytest.mark.parametrize("boundary", ["before_snapshot", "after_snapshot", "after_unlink", "after_definition",
+                                     "before_canonical"])
+def test_initialization_force_pipeline_retry_after_kill(tmp_path, example_dir, fake_engine_env, stubs,
+                                                       monkeypatch, boundary):
+    from pocketvina.io.writer import ligands_sha256
+
+    plist, smiles = make_inputs(tmp_path, example_dir, proteins=[FIXTURE_RECEPTOR], ligands=("molecule1",))
+    out = tmp_path / "results"
+    config = dict(protein_paths=str(plist), smiles_file=str(smiles), output_dir=str(out), output_format="atlas",
+                  tmp_dir=str(tmp_path / "tmp"), top_pockets=1, seed=42)
+    pipeline.run_atlas(PocketVinaConfig(**config))
+    rd = ResultsDir(out)
+    old = rd.run_manifest()
+    old_bytes = Path(rd.ligands_file).read_bytes()
+    protein_files = {f: (out / f).read_bytes() for f in results_files(out) if FIXTURE_RECEPTOR.stem in f}
+    calls = len(fake_engine_env.calls())
+    config["seed"] = 7
+    run_and_kill(tmp_path, config, ("force_" + boundary, 1), force=True)
+    published = boundary in ("after_definition", "before_canonical")
+    manifest = rd.run_manifest()
+    assert manifest["params"]["seed"] == (7 if published else 42)
+    elected = Path(rd.manifest_file).read_bytes()
+    expected = (out / manifest["initial_ligands"]["path"]).read_bytes()
+    assert (out / old["initial_ligands"]["path"]).read_bytes() == old_bytes
+    rd.recover_ligands(tmp_dir=config["tmp_dir"])
+    assert Path(rd.ligands_file).read_bytes() == expected
+    assert Path(rd.manifest_file).read_bytes() == elected
+
+    def forbidden(*args, **kw):
+        pytest.fail("forced retry prepared new conformers despite an elected snapshot")
+
+    if published:
+        # Exercise the pipeline's pre-init recovery as well as the writer's identical forced retry.
+        Path(rd.ligands_file).unlink()
+        monkeypatch.setattr(pipeline, "prepare_ligands", forbidden)
+    pipeline.run_atlas(PocketVinaConfig(**config), force=True)
+    if published:
+        assert Path(rd.manifest_file).read_bytes() == elected
+        assert Path(rd.ligands_file).read_bytes() == expected
+    assert rd.run_manifest()["params"]["seed"] == 7
+    assert len(fake_engine_env.calls()) == calls
+    assert {f: (out / f).read_bytes() for f in protein_files} == protein_files
+    initialization_files(out)
+    candidates = set()
+    for path in (out / "initialization").iterdir():
+        assert pq.read_schema(path).equals(tables.LIGANDS)
+        assert path.name.startswith("ligands-" + ligands_sha256(read_table(path)) + "-")
+        candidates.add(path.relative_to(out).as_posix())
+    assert results_files(out) == expected_files(out, {FIXTURE_RECEPTOR.stem: "pdbqt"}) | candidates
+    # SIGKILL can leave the killed process's private scratch folder; successful retries clean their own.
 
 
 SIGTERM_DRIVER = """\
@@ -763,7 +1370,7 @@ def test_atlas_failed_engine_leaves_proteins_for_a_rerun(tmp_path, example_dir, 
     assert set(pv.failed_proteins) == set(EXAMPLE_PROTEINS)
     assert "clGetPlatformIDs failed" in pv.failed_proteins["1fbl"]
     assert ResultsDir(out).done_proteins() == set()
-    assert results_files(out) == {"MANIFEST.json", "tables/ligands.parquet"}
+    assert results_files(out) == expected_files(out, {})
 
     monkeypatch.setenv("POCKETVINA_ENGINE", str(fake_engine_env))
     pv = PocketVinaGPU(atlas_config(plist, smiles, out, tmp_path / "tmp"))
@@ -926,7 +1533,7 @@ def test_run_atlas_takes_any_config_but_only_an_atlas_pocketvina(tmp_path, examp
                               tmp_dir=str(tmp_path / "tmp"), top_pockets=1)
     assert pipeline.run_atlas(config) == str(out)
     assert config.output_format == "files"  # the caller's config is not changed
-    assert results_files(out) == expected_files({"AF-Q96LA5-F1-model_v4": "pdbqt"})
+    assert results_files(out) == expected_files(out, {"AF-Q96LA5-F1-model_v4": "pdbqt"})
     assert len(fake_engine_env.calls()) == 1
     with pytest.raises(ValueError, match="num_modes"):
         pipeline.run_atlas(dataclasses.replace(config, num_modes=200))
@@ -1028,7 +1635,7 @@ def test_atlas_database_workflow(tmp_path, example_dir, fake_engine_env):
     prot = read_table(out / "tables" / "proteins" / f"{pid}.parquet").iloc[0]
     assert (prot.uniprot, prot.n_pockets, prot.n_pockets_docked) == ("Q96LA5", 2, 2)
     assert json.loads((out / "MANIFEST.json").read_text())["params"]["pocket_source"] == "database"
-    assert results_files(out) == expected_files({pid: "pdbqt"})
+    assert results_files(out) == expected_files(out, {pid: "pdbqt"})
 
 
 # --- ligands per engine call, ligand order, engine timeout ---------------------------------------------------------
@@ -1227,7 +1834,7 @@ def test_files_format_combined_results(tmp_path, example_dir, fake_engine_env, s
         assert config.protein_paths == str(inputs / "proteins.txt")
         PocketVinaGPU(config).execute_docking()
 
-        df = pd.read_csv(cwd / "out" / "combined_results.csv", float_precision="round_trip")
+        df = pd.read_csv(cwd / "out" / "combined_results.csv")
         assert list(df.columns) == LEGACY_CSV_COLUMNS
         # the second run reuses the batch folder and must not combine the first protein's outputs again
         expected = {(f"{p}-pocket{k}", name, e, lb, ub, mode, k)
@@ -1323,7 +1930,7 @@ def make_database(tmp_path):
 
 def check_database_combined_csv(out, names):
     """combined_results.csv of the ``make_database`` protein docked with the fake engine (legacy protein names)."""
-    df = pd.read_csv(out / "combined_results.csv", float_precision="round_trip")
+    df = pd.read_csv(out / "combined_results.csv")
     assert list(df.columns) == LEGACY_CSV_COLUMNS
     expected = {("AF-Q96LA5-F1-model_v1", name, e, lb, ub, mode, k) for name in names
                 for k in (1, 2) for mode, (e, lb, ub) in enumerate(
@@ -1396,6 +2003,147 @@ def crop_pdb(src, dst, n_atoms=CROP_ATOMS):
     with open(dst, "w") as f:
         f.writelines(lines + ["HETATM 9999  O   HOH A 999      1.000   1.000   1.000  1.00  0.00           O\n"])
     return dst
+
+
+@pytest.mark.parametrize("suffix", [".pdb", ".ent.gz", ".pdbqt", ".pdbqt.gz"])
+@pytest.mark.parametrize("records", [
+    "MODEL 1\n{atom}ENDMDL\nMODEL 2\n{atom}ENDMDL\n",
+    "MODEL 1\n{atom}ENDMDL\nMODEL 1\n{atom}ENDMDL\n",
+    "MODEL 1\n{atom}MODEL 2\n{atom}ENDMDL\nENDMDL\n",
+    "MODEL 1\n{atom}", "{atom}ENDMDL\n", "MODEL 1\nENDMDL\n",
+    "{atom}MODEL 1\n{atom}ENDMDL\n", "MODEL 1\n{atom}ENDMDL\nHETATM\n",
+    "MODEL\n{atom}ENDMDL\n", "MODEL x\n{atom}ENDMDL\n", "MODEL1\n{atom}ENDMDL\n",
+    "MODEL 1\n{atom}ENDMDL junk\n", " MODEL 1\n{atom}ENDMDL\n MODEL 2\n{atom}ENDMDL\n",
+])
+def test_receptor_model_boundaries(tmp_path, monkeypatch, suffix, records):
+    source = tmp_path / ("input" + suffix)
+    raw = records.format(atom=FIXTURE_RECEPTOR.read_text().splitlines(True)[0]).replace("\n", "\r\n").encode()
+    source.write_bytes(gzip.compress(raw) if suffix.endswith(".gz") else raw)
+    monkeypatch.setattr(pv_main.pybel, "readstring", lambda *a, **kw: pytest.fail("unexpected conversion"))
+    monkeypatch.setattr(pv_main.p2rank, "java_version", lambda: pytest.fail("unexpected Java probe"))
+    with pytest.raises(ValueError, match="extract one receptor model"):
+        pipeline.receptor_pdbqt(source)
+    with pytest.raises(ValueError, match="extract one receptor model"):
+        pipeline.predict_pockets(source, tmp_path / "work")
+    assert not (tmp_path / "work").exists()
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n", b"\r"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_receptor_model_records(tmp_path, newline, wrapped):
+    src = tmp_path / "input.pdbqt.gz"
+    atom = FIXTURE_RECEPTOR.read_bytes().splitlines()[0]
+    lines = [b"REMARK MODEL 3", b"", atom, b"TER"]
+    records = [b"MODEL        7", *lines, b"ENDMDL"] if wrapped else lines
+    src.write_bytes(gzip.compress(newline.join(records + [b""])))
+    dest = tmp_path / "engine.pdbqt"
+    expected = b"\n".join(lines + [b""])
+    assert pipeline._receptor_pdbqt(str(src), str(dest), lambda: None) == dest.read_bytes() == expected
+
+
+def test_receptor_model_child(tmp_path, example_dir):
+    pdb = crop_pdb(example_dir / "proteins" / "1fbl.pdb", tmp_path / "input.pdb")
+    expected = pipeline.receptor_pdbqt(pdb).encode()
+    wrapped = b"MODEL 42\n" + pdb.read_bytes() + b"ENDMDL\n"
+    dest = tmp_path / "engine.pdbqt"
+    pdb.write_bytes(wrapped)
+    assert pipeline._receptor_pdbqt(str(pdb), str(dest), lambda: None) == expected
+    dest.unlink()
+    pdb.write_bytes(wrapped * 2)
+    with pytest.raises(ValueError, match="extract one receptor model"):
+        pipeline._receptor_pdbqt(str(pdb), str(dest), lambda: None)
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_receptor_model_resume(input_identity_run, fake_engine_env, legacy):
+    cfg, source, _ = input_identity_run
+    manifest = Path(cfg.output_dir) / "manifest" / f"{source.stem}.json"
+    data = json.loads(manifest.read_text())
+    source.write_bytes((b"MODEL 1\n" + source.read_bytes() + b"ENDMDL\n") * 2)
+    if legacy:
+        del data["summary"]["input_identity"]
+    else:
+        # Simulate a completed run from a version that accepted this exact input.
+        data["summary"]["input_identity"]["structure_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest.write_text(json.dumps(data))
+    before = manifest.read_bytes()
+    calls = len(fake_engine_env.calls())
+    with pytest.raises(pipeline.RunAborted, match="extract one receptor model"):
+        pipeline.run_atlas(cfg, force=True)
+    assert manifest.read_bytes() == before and len(fake_engine_env.calls()) == calls
+
+
+@pytest.mark.parametrize("workflow", ["cached", "database", "atlas"])
+@pytest.mark.parametrize("bad_model", [False, True])
+def test_receptor_model_handoff(tmp_path, example_dir, fake_engine_env, monkeypatch, workflow, bad_model):
+    from test_gpu import wrapper_engine
+
+    out = tmp_path / "out"
+    source = tmp_path / "input.pdbqt"
+    if workflow == "database":
+        db, listing = make_database(tmp_path)
+        source = db / "AF_conservation" / "structures" / "AF-Q96LA5-F1-model_v1_filtered.pdbqt"
+    atom = FIXTURE_RECEPTOR.read_bytes().splitlines()[0]
+    body = b"REMARK keep\r\n\r\n" + atom + b"\r\nTER\r\n"
+    raw = (b"MODEL 3\r\n" + body + b"ENDMDL\r\n") * (2 if bad_model else 1)
+    source.write_bytes(raw)
+    plist, smiles = make_inputs(tmp_path, example_dir, ligands=("molecule1",), proteins=[source])
+    settings = dict(smiles_file=str(smiles), top_pockets=1, output_dir=str(out), tmp_dir=str(tmp_path / "tmp"))
+    if workflow == "database":
+        settings.update(database_path=str(db), protein_list=str(listing))
+    else:
+        settings["protein_paths"] = str(plist)
+        if workflow == "cached":
+            cached = out / "proteins" / "structures" / source.name
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(raw)
+            (out / "proteins" / "pockets").mkdir()
+            write_pockets(out / "proteins" / "pockets" / "input.csv", 1)
+            source.write_bytes(body)  # Only the cached copy has model markers.
+        else:
+            settings.update(output_format="atlas", pockets_dir=str(tmp_path / "pockets"))
+            (tmp_path / "pockets").mkdir()
+            write_pockets(tmp_path / "pockets" / "input.csv", 1)
+    original = source.read_bytes()
+    capture = tmp_path / "capture"
+    script = ("from pathlib import Path\n"
+              "path = Path(dict(line.split(' = ', 1) for line in config.splitlines())['receptor'])\n"
+              f"Path({str(capture)!r}).write_bytes(path.read_bytes())\n"
+              f"Path({str(capture)!r} + '.path').write_text(str(path))\n")
+    monkeypatch.setenv("POCKETVINA_ENGINE", str(wrapper_engine(tmp_path, fake_engine_env, script)))
+    pv = PocketVinaGPU(PocketVinaConfig(**settings))
+    if workflow != "atlas":
+        assert bool(pv.process_proteins()) == (not bad_model)
+    pv.execute_docking()
+    assert source.read_bytes() == original
+    if workflow == "cached":
+        assert cached.read_bytes() == raw
+    assert not os.listdir(settings["tmp_dir"])
+    if bad_model:
+        assert not capture.exists() and not fake_engine_env.calls()
+    else:
+        engine_path = Path(capture.with_suffix(".path").read_text())
+        assert engine_path.name == source.name and not engine_path.exists()
+        assert capture.read_bytes() == body.replace(b"\r\n", b"\n")
+        assert len(fake_engine_env.calls()) == 1
+        if workflow == "atlas":
+            assert gzip.decompress((out / "structures" / "input.pdbqt.gz").read_bytes()) == raw
+            summary = json.loads((out / "manifest" / "input.json").read_text())["summary"]
+            assert summary["input_identity"]["structure_sha256"] == hashlib.sha256(raw).hexdigest()
+
+
+def test_receptor_model_cache_cannot_hide_source(tmp_path, monkeypatch):
+    proc = P2RankProcessor(P2RankConfig(output_dir=str(tmp_path / "out")))
+    sources = [tmp_path / name for name in ("bad.pdb", "valid.pdb")]
+    for path in sources:
+        path.write_text("ATOM  \n")
+        (Path(proc.structures_dir) / f"{path.stem}.pdbqt").write_text("ATOM  \n")
+        write_pockets(Path(proc.pockets_dir) / f"{path.stem}.csv", 1)
+    sources[0].write_text("MODEL 1\nATOM  \nENDMDL\n" * 2)
+    monkeypatch.setattr(pv_main.p2rank, "java_version", lambda: pytest.fail("unexpected Java probe"))
+    assert not proc.run_p2rank(str(sources[0]))
+    assert proc.process_file_list(sources) == {str(sources[0]): False, str(sources[1]): True}
 
 
 def test_receptor_pdbqt_matches_obabel_cli(tmp_path, example_dir):
@@ -1726,8 +2474,40 @@ def test_real_p2rank_and_receptor_end_to_end(tmp_path, example_dir, fake_engine_
     ligands = read_table(out / "tables" / "ligands.parquet")
     n_pockets = len(read_table(out / "tables" / "pockets" / "1fbl.parquet"))
     check_protein(out, "1fbl", ligands, n_pockets=n_pockets, K=1, docked=(1,))
-    assert results_files(out) == expected_files({"1fbl": "pdb"}) | {"sas/1fbl.json.gz"}
+    assert results_files(out) == expected_files(out, {"1fbl": "pdb"}) | {"sas/1fbl.json.gz"}
     assert os.listdir(tmp_path / "tmp") == []
     with Results(out) as res:
         points = res.sas("1fbl")
     assert list(points["pockets"]) == ["1"] and len(points["other_pockets"]) == n_pockets - 1 and points["rest"]
+
+
+def test_input_identity_force_does_not_replace_definition_on_mismatch(input_identity_run, fake_engine_env):
+    cfg, source, _ = input_identity_run
+    tree = Path(cfg.output_dir)
+    before = {name: (tree / name).read_bytes() for name in results_files(tree)}
+    count = len(fake_engine_env.calls())
+    source.write_bytes(source.read_bytes() + b"REMARK different input\n")
+    cfg.seed = 7 if cfg.seed != 7 else 42
+    with pytest.raises(pipeline.RunAborted, match="structure_sha256"):
+        pipeline.run_atlas(cfg, force=True)
+    assert len(fake_engine_env.calls()) == count
+    assert {name: (tree / name).read_bytes() for name in results_files(tree)} == before
+
+
+def test_initialization_resume_reads_verified_table_once(tmp_path, monkeypatch):
+    rd = ResultsDir(tmp_path / "out")
+    prepared = ligands_df(pdbqt="original")
+    rd.init_run({}, prepared)
+    rows = list(zip(prepared.ligand_id, prepared.smiles_input, strict=True))
+    cfg = types.SimpleNamespace(tmp_dir=str(tmp_path / "scratch"))
+    reads = []
+    real_read = pipeline.pq.read_table
+
+    def track(path, **kw):
+        reads.append(path)
+        return real_read(path, **kw)
+
+    monkeypatch.setattr(pipeline.pq, "read_table", track)
+    result = pipeline._ligand_table(rd, rows, {}, cfg, False)
+    assert result.equals(tables.to_arrow(prepared, tables.LIGANDS))
+    assert len(reads) == 1
