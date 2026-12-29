@@ -387,9 +387,24 @@ To read the folder by default, set `POCKETVINA_ATLAS` to its full path, for exam
 
 ## Where files are kept
 
-Files read over the internet are kept in `~/.cache/pocketvina/atlas/` (or `$XDG_CACHE_HOME/pocketvina/atlas/`), so
-the second look is fast. The lists of the SAS point files and ChEMBL files are checked with the server once for each
-`Atlas()`, so updates of the site show up without deleting the folder. You can delete this folder at any time.
+### Recovering cached files
+
+PocketVina caches remote Atlas files under `~/.cache/pocketvina/atlas/` or
+`$XDG_CACHE_HOME/pocketvina/atlas/`. When a cached JSON, compressed JSON or
+Parquet file cannot be decoded, the reader tries one fresh download. Network
+retries for interrupted transfers still apply. The reader checks the new
+data before replacing the cached file. For Parquet it reads the requested
+columns and verifies page checksums when present.
+
+If the download fails or the new file is invalid, the old bytes stay in
+place. You can try the same read again later. Local releases are read directly
+and are never changed by this repair.
+
+The SAS and ChEMBL file lists are checked with the server on first use.
+A usable cached list remains available if that check fails. If a file no
+longer matches its listing, PocketVina requests a fresh list. A failed
+refresh can be tried again in the same `Atlas` session on a later call.
+A successful refresh or a definitive HTTP 404 ends those refresh attempts.
 
 ## Citing
 
