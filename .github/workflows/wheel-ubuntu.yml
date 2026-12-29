@@ -39,10 +39,10 @@ jobs:
           apt-get update -o APT::Update::Error-Mode=any
           apt-get install -y --no-install-recommends git curl ca-certificates bzip2 build-essential clang opencl-c-headers \
             libxrender1 libxext6 libfreetype6 libfontconfig1 libglib2.0-0 libgomp1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-wheel
+      - uses: $/.github/actions/setup-wheel
       - name: Install Linux wheel repair tools
         run: |
           set -euo pipefail
@@ -75,7 +75,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Test the same wheel on newer Python versions
         run: bash .github/scripts/check-wheel.sh 3.13.18 3.14.10
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: python-dist-linux
           path: dist/
