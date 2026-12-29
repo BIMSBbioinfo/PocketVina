@@ -748,7 +748,8 @@ def test_pair_of_a_named_entry_uses_its_own_run(atlas, atlas_dir):
 
 def _protein_identifiers(atlas, uniprot):
     """(matched, identifier) of each kind of protein identifier, from the fixture's search files."""
-    row = dict(zip(atlas.source.json("search/index.json")["proteins_columns"], atlas._protein_row(uniprot)))
+    row = dict(zip(atlas.source.json("search/index.json")["proteins_columns"],
+                   atlas._protein_row(uniprot), strict=False))
     synonyms = [s for s in row["synonyms"].split() if list(atlas.search(s)["id"]) == [uniprot]]
     return [("gene", row["gene"]), ("gene", row["gene"].lower()), ("UniProt accession", uniprot),
             ("UniProt accession", uniprot.lower()), ("entry name", row["entry"]), ("Entrez ID", row["entrez"]),

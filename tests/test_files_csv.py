@@ -14,7 +14,7 @@ COLUMNS = ["protein", "molecule_name", "affinity (kcal/mol)", "dist from rmsd l.
 
 
 def mode(rank, number=1):
-    return dict(zip(COLUMNS[2:], [-3.5, 0.1, 0.2, number, rank]))
+    return dict(zip(COLUMNS[2:], [-3.5, 0.1, 0.2, number, rank], strict=True))
 
 
 def read_table(path):

@@ -1133,7 +1133,7 @@ def test_atlas_results_do_not_depend_on_the_ligand_file_order(tmp_path, example_
     reordered, single = results(tmp_path / "reversed"), results(tmp_path / "single")
 
     assert reordered[0] == plain[0]
-    for got, want in zip(reordered[1:], plain[1:]):
+    for got, want in zip(reordered[1:], plain[1:], strict=False):
         pd.testing.assert_frame_equal(got, want)
     modes = plain[1]
     for i in range(4):  # ligand i is docked i-th in the call

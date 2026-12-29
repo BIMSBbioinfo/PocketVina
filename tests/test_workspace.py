@@ -287,7 +287,7 @@ def test_listed_pairs_as_before_without_reading_every_pair(three, monkeypatch):
         return table(self, name, protein, columns)
 
     monkeypatch.setattr(Results, "table", table_read)
-    for (proteins, max_ligands, selection), expected in zip(cases, want):
+    for (proteins, max_ligands, selection), expected in zip(cases, want, strict=False):
         data = workspace.workspace_data(three, proteins, max_ligands=max_ligands, selection=selection)
         assert listing(data) == expected
         used = sorted({r["lig"] for p in data["proteins"] for r in p["rows"]})

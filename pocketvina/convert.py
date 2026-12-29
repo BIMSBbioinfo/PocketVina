@@ -212,7 +212,7 @@ def _add_hydrogens(mol: Chem.Mol, pose_hs) -> Chem.Mol:
         if coords:
             hs = [n.GetIdx() for n in atom.GetNeighbors() if n.GetAtomicNum() == 1]
             if len(hs) == len(coords):
-                for i, xyz in zip(hs, coords):
+                for i, xyz in zip(hs, coords, strict=False):
                     conf.SetAtomPosition(i, Point3D(*xyz))
                     fixed.add(i)
     _relax_hydrogens(mol, fixed)
@@ -282,9 +282,9 @@ def _template_matches(tmpl: Chem.Mol, heavy: Chem.Mol, pose_h: Optional[List[int
     target = heavy
     if pose_h is not None:
         target = Chem.Mol(heavy)
-        for q, t in zip(query.GetAtoms(), tmpl.GetAtoms()):
+        for q, t in zip(query.GetAtoms(), tmpl.GetAtoms(), strict=False):
             q.SetIsotope(t.GetTotalNumHs() + 1 if t.GetAtomicNum() != 6 else 0)
-        for atom, n in zip(target.GetAtoms(), pose_h):
+        for atom, n in zip(target.GetAtoms(), pose_h, strict=False):
             atom.SetIsotope(n + 1 if atom.GetAtomicNum() != 6 else 0)
     return target.GetSubstructMatches(query, uniquify=False, maxMatches=_MAX_TEMPLATE_MATCHES)
 

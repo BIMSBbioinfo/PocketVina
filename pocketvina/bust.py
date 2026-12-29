@@ -584,7 +584,7 @@ def _select_poses(res: Results, pid: str, select: str, top_k: int, smiles: Dict[
             if k >= 1 and st == "ok" and ln}
     modes = res.modes(pid, columns=["ligand_idx", "pocket", "mode", "affinity"])
     modes = modes.sort_values(["ligand_idx", "affinity", "pocket", "mode"], kind="stable")
-    ids = dict(zip(pairs["ligand_idx"].astype(int), pairs["ligand_id"]))
+    ids = dict(zip(pairs["ligand_idx"].astype(int), pairs["ligand_id"], strict=False))
 
     def pose(i, k, mode):
         if best.get(i) == (k, mode):  # the stored SDF of the best pose, as select="best" checks it
@@ -749,7 +749,7 @@ class _Session:
             else:
                 payload = self._payloads(pid, poses)
                 found = self.pool.check(text, [lambda n=n: payload(n) for n in todo], label=pid)
-                outcome = dict(zip(todo, found))
+                outcome = dict(zip(todo, found, strict=False))
         rows = [self._row(pid, uniprot, p, outcome.get(n)) for n, p in enumerate(poses)]
         rows.sort(key=lambda r: (r["ligand_idx"], r["pocket"], r["mode"]))
         schema = self.schema
@@ -797,7 +797,7 @@ class _Session:
             row.update(pb_status=result["status"], error=result.get("error"))
             return row
         values = result["values"]
-        failed = [name for name, v in zip(self.names, values) if v is False]
+        failed = [name for name, v in zip(self.names, values, strict=False) if v is False]
         row.update(pb_status="invalid" if failed else "valid", pb_valid=not failed,
                    pb_mask=sum(1 << b for b, v in enumerate(values) if v is True),
                    pb_na_mask=sum(1 << b for b, v in enumerate(values) if v is None),

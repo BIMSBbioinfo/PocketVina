@@ -98,7 +98,7 @@ def test_model_blocks_have_real_layout(fake_engine_env, tmp_path, real_run, opti
         fb, rb = blocks(fake), blocks(real)
         assert len(fb) == len(rb) == real_run.n_modes
         assert fake.endswith("ENDMDL\n") and real.endswith("ENDMDL\n")
-        for i, (f, r) in enumerate(zip(fb, rb), 1):
+        for i, (f, r) in enumerate(zip(fb, rb, strict=False), 1):
             assert f[0] == r[0] == f"MODEL {i}"
             assert f[-1] == r[-1] == "ENDMDL"
             assert f[2:-1] == ligand  # input lines unchanged
@@ -137,7 +137,7 @@ def test_output_parses_like_atlas_modes_of(fake_engine_env, tmp_path, real_run, 
     ends = [m.end() - 1 for m in ENDMDL_FAST.finditer(r)]
     assert len(starts) == len(ends) == len(VINA_FAST.findall(r)) == 20
     assert starts[0] == 0 and ends[-1] == len(raw)
-    assert b"".join(raw[s:e] for s, e in zip(starts, ends)) == raw
+    assert b"".join(raw[s:e] for s, e in zip(starts, ends, strict=False)) == raw
 
 
 # --- determinism and options ---------------------------------------------------------------------------------------
@@ -516,11 +516,11 @@ def test_fixture_poses_lie_in_their_pocket_box(real_run):
     receptor = _pose_atoms(real_run.receptor.read_text())
     for pocket in real_run.pockets:
         center = real_run.pocket_center(pocket)
-        assert min(sum((a - c) ** 2 for a, c in zip(r[1:], center)) for r in receptor) < 6.0 ** 2
+        assert min(sum((a - c) ** 2 for a, c in zip(r[1:], center, strict=False)) for r in receptor) < 6.0 ** 2
         for name in real_run.docked:
             for model in blocks(real_run.output(name, pocket).read_text()):
                 for _, *xyz in _pose_atoms("\n".join(model)):
-                    assert all(abs(a - c) <= 10.5 for a, c in zip(xyz, center))
+                    assert all(abs(a - c) <= 10.5 for a, c in zip(xyz, center, strict=False))
 
 
 AD_TO_ELEMENT = {"A": "C", "NA": "N", "OA": "O", "SA": "S", "HD": "H", "HS": "H", "NS": "N", "OS": "O"}

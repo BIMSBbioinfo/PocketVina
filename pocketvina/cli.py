@@ -422,7 +422,7 @@ def _dock_config(opts: dict, protein_list_file: Optional[str]) -> PocketVinaConf
         kw["seed"] = None if opts["seed"] == RANDOM_SEED else opts["seed"]
     pocket = {}
     if opts["box"] is not None:
-        pocket.update(zip(("size_x", "size_y", "size_z"), (_plain_number(v) for v in opts["box"])))
+        pocket.update(zip(("size_x", "size_y", "size_z"), (_plain_number(v) for v in opts["box"]), strict=False))
     if opts["thread"] is not None:
         pocket["thread"] = opts["thread"]
     if pocket:

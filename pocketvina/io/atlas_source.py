@@ -385,7 +385,7 @@ class Source:
                 merged.append([offset, offset + length])
         reads = [(path, start, end) for path, merged in spans.items() for start, end in merged]
         got = {(path, start): data for (path, start, _), data in
-               zip(reads, map(lambda r: self.range(r[0], r[1], r[2] - r[1]), reads))}
+               zip(reads, map(lambda r: self.range(r[0], r[1], r[2] - r[1]), reads), strict=False)}
         out = []
         for path, offset, length in asks:
             if length <= 0:
@@ -649,16 +649,16 @@ def pose_records(source: Source, records: Sequence[Tuple[dict, int, int, int]],
     first = source.ranges(tables + [top for top in tops if top[2]], map)
     raw_tops = iter(first[len(tables):])
     spans, all_starts = [], []
-    for (ref, idx, *_), raw in zip(records, first):
+    for (ref, idx, *_), raw in zip(records, first, strict=False):
         starts = struct.unpack(f"<{int(ref['K']) + 1}Q", raw)
-        if any(end < start for start, end in zip(starts, starts[1:])):
+        if any(end < start for start, end in zip(starts, starts[1:], strict=False)):
             raise ValueError(f"{ref['file']}: table B is not in order at record {idx}")
         spans.append((ref["file"], starts[0], starts[-1] - starts[0]))
         all_starts.append(starts)
     out = []
-    for starts, span, top in zip(all_starts, source.ranges(spans, map), tops):
+    for starts, span, top in zip(all_starts, source.ranges(spans, map), tops, strict=False):
         blocks = [posefile.gunzip_member(span[start - starts[0]:end - starts[0]]) if end > start else None
-                  for start, end in zip(starts, starts[1:])]
+                  for start, end in zip(starts, starts[1:], strict=False)]
         out.append((blocks, posefile.gunzip_member(next(raw_tops)) if top[2] else None))
     return out
 

@@ -761,7 +761,8 @@ def test_export(tmp_path, imported, monkeypatch):
     assert result.stdout.strip() == f"2 files written to {tmp_path / 'home' / 'poses'}"
     assert len(list((tmp_path / "home" / "poses" / PID).iterdir())) == 2
     pairs = Results(imported).pairs()
-    expected = sorted(f"{PID}-pocket{k}-{lig}_best.sdf" for lig, k in zip(pairs.ligand_id, pairs.best_pocket) if k > 0)
+    expected = sorted(f"{PID}-pocket{k}-{lig}_best.sdf"
+                      for lig, k in zip(pairs.ligand_id, pairs.best_pocket, strict=False) if k > 0)
     assert sorted(p.name for p in (out / PID).iterdir()) == expected and len(expected) == 2
     result = ok(invoke("export", "--results", imported, "--what", "all", "--format", "csv", "--out", tmp_path / "csv",
                        "--protein", PID))
@@ -865,7 +866,7 @@ def test_bench_gpu(tmp_path, example_dir, fake_engine_env, stubs, monkeypatch):
     assert "GPU: OpenCL (auto)" in result.stdout and "ligands_per_hour" in result.stdout
     lines = result.stdout.splitlines()
     head = next(n for n, line in enumerate(lines) if line.split()[:1] == ["procs"])
-    table = [dict(zip(lines[head].split(), line.split())) for line in lines[head + 1:head + 3]]
+    table = [dict(zip(lines[head].split(), line.split(), strict=False)) for line in lines[head + 1:head + 3]]
     assert [r["procs"] for r in table] == ["1", "2"] and "None" not in result.stdout  # not sampled: "-"
     assert {r[c] for r in table for c in ("peak_vram_mib", "gpu_util_mean", "gpu_mem_used_max_mib")} == {"-"}
     df = pd.read_csv(out / cli.BENCH_CSV)

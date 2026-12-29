@@ -74,10 +74,10 @@ def test_select_poses_and_names(res, pocket, mode, poses, name):
     assert sel.smiles == res.ligands().set_index("ligand_id").loc[LIG, "smiles_input"]
     df = sel.poses
     assert list(df.columns) == ["pocket", "mode", "vina", "rmsd_lb", "rmsd_ub"]
-    assert list(zip(df["pocket"], df["mode"])) == poses
+    assert list(zip(df["pocket"], df["mode"], strict=False)) == poses
     scores = modes_of(res)
     assert [tuple(r) for r in df[["vina", "rmsd_lb", "rmsd_ub"]].itertuples(index=False)] == [scores[p] for p in poses]
-    for p, (k, m) in zip(sel._poses, poses):
+    for p, (k, m) in zip(sel._poses, poses, strict=False):
         assert p.model.decode() == res.pose_model(PID, LIG, k, m)
     assert sel.name == f"{STEM}_{name}"
 
@@ -237,7 +237,7 @@ def test_export_pdbqt(res, tmp_path):
     models = pdbqt.parse_modes(data)
     assert [m.mode for m in models] == [1, 2]
     assert [m.affinity for m in models] == [modes_of(res)[(k, 2)][0] for k in (1, 2)]
-    for n, (m, k) in enumerate(zip(models, (1, 2)), 1):
+    for n, (m, k) in enumerate(zip(models, (1, 2), strict=False), 1):
         text = data[m.raw_offset:m.raw_offset + m.raw_length].decode()
         original = res.pose_model(PID, LIG, k, 2)
         lines = text.splitlines()
@@ -459,10 +459,10 @@ def test_bust_in_memory(res, results_dir, tmp_path, monkeypatch):
     assert os.listdir(tmp_path) == []  # nothing written
     (tmp_path / "expected").mkdir()
     expected = path_based(res, PID, [Row(0, LIG, 1, 1), Row(0, LIG, 2, 1)], tmp_path / "expected")
-    for (_, got), (_, want) in zip(df.iterrows(), expected.iterrows()):
+    for (_, got), (_, want) in zip(df.iterrows(), expected.iterrows(), strict=False):
         values = [bust._flag(want[n]) for n in names]
         assert [None if pd.isna(got[n]) else bool(got[n]) for n in names] == values
-        failed = [n for n, v in zip(names, values) if v is False]
+        failed = [n for n, v in zip(names, values, strict=False) if v is False]
         assert got["pb_valid"] == (not failed) and got["pb_status"] == ("invalid" if failed else "valid")
         assert got["failed_checks"] == (", ".join(failed) or None)
     assert set(df["pb_status"]) == {"valid"}

@@ -33,13 +33,12 @@ mode. The engine included in a fresh checkout targets Linux.
 Install PocketVina with the development tools (pytest, the pinned ruff, the notebook runner) and Meeko.
 
 ```bash
-conda create -n pocketvina-dev -c conda-forge python=3.11 pip -y
+conda create -n pocketvina-dev -c conda-forge python=3.12 pip -y
 conda activate pocketvina-dev
 pip install -e ".[dev,meeko]"
 ```
 
-The code must run on Python 3.9 (CI tests 3.9 to 3.12): no `match` statements, and `Optional[int]` instead of
-`int | None`. Please ask in an issue before you add a dependency.
+The code must run on Python 3.12 through 3.14. Please ask in an issue before you add a dependency.
 
 The engine's sources (C++ and OpenCL) are in `pocketvina/main`, `pocketvina/lib` and `pocketvina/OpenCL`.
 [Building the engine](docs/installation.md#building-the-engine) shows how to compile it.
@@ -63,9 +62,14 @@ POCKETVINA_GPU_TESTS=1 python -m pytest tests -m gpu
 
 Tests marked `network` read the public PocketVina Atlas and run only with `POCKETVINA_NETWORK_TESTS=1`.
 
+CI installs the wheel built from the source distribution on Python 3.12, 3.13 and 3.14.
+For local runs with the same direct dependencies, add `-c .github/constraints.txt` to the
+pip install command above. Update the constraints when refreshing dependencies and check
+the Conda solve separately. The weekly CI run resolves current releases without that file.
+
 ## Lint
 
-CI checks the code with ruff 0.17.3, the version the `dev` extra installs (newer versions add rules):
+CI checks the code with ruff 0.17.8, the version the `dev` extra installs (newer versions add rules):
 
 ```bash
 ruff check pocketvina/io pocketvina/*.py tests
@@ -76,7 +80,7 @@ ruff check pocketvina/io pocketvina/*.py tests
 The docs are the Markdown pages in `docs/`, built with Sphinx. Build them as CI does, with warnings as errors:
 
 ```bash
-pip install -r docs/requirements.txt
+pip install -c .github/constraints.txt -r docs/requirements.txt
 sphinx-build -W -b html docs docs/_build/html
 ```
 
@@ -87,7 +91,7 @@ Then open `docs/_build/html/index.html`.
 Open pull requests against the `dev` branch, not `main`. Add an entry for your change to
 [docs/changelog.md](docs/changelog.md) under `## Not released yet`, in the matching part (Added, Changed, Fixed or
 Removed), written for users. If that section is not there yet, add it at the top. If you change what the code does,
-add or update a test for it. For every pull request, CI runs ruff and the tests (on Python 3.9 to 3.12). It also
+add or update a test for it. For every pull request, CI runs ruff and the tests (on Python 3.12 to 3.14). It also
 builds the docs when the docs or the code change.
 
 By contributing, you agree that your contribution is released under the same licence as the files it changes (see

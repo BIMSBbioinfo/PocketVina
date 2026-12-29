@@ -3,8 +3,8 @@
 #   sphinx-build -W -b html docs docs/_build/html
 # pocketvina itself is imported from the checkout with its heavy dependencies mocked (docs/conf.py); only the
 # command line's click is needed for real. Same packages as the "docs" extra in pyproject.toml.
-sphinx>=7.2
-myst-parser>=3
-furo>=2024.1.29
-sphinx-click>=5
-click>=8
+sphinx>=9.1.1
+myst-parser>=5.2
+furo>=2025.12.19
+sphinx-click>=6.3
+click

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -114,6 +115,31 @@ def test_round_trip_rows_and_frames(tmp_path):
     assert pq.read_table(tmp_path / "l2.parquet").equals(pq.read_table(tmp_path / "l1.parquet"))
     write_table(pq.read_table(tmp_path / "l1.parquet"), tables.LIGANDS, tmp_path / "l3.parquet")
     assert pq.read_table(tmp_path / "l3.parquet").equals(pq.read_table(tmp_path / "l1.parquet"))
+
+
+@pytest.mark.parametrize("text_type", [pa.string(), pa.large_string()])
+def test_read_table_strings(tmp_path, text_type):
+    """Keep empty strings distinct from missing text across parts and column projections."""
+    data = pa.table({
+        "label": pa.array([None, "", "α"], type=text_type),
+        "missing": pa.nulls(3, type=text_type),
+        "flag": [None, False, True],
+        "score": pa.array([float("nan"), None, 1.5], type=pa.float32()),
+    })
+    empty = read_table(tmp_path, columns=["label"], schema=data.schema)
+    assert empty.empty and list(empty.columns) == ["label"] and empty.label.dtype == object
+    pq.write_table(data.slice(1), tmp_path / "b.parquet")
+    pq.write_table(data.slice(0, 1), tmp_path / "a.parquet")
+    df = read_table(tmp_path)
+    assert isinstance(df, pd.DataFrame)
+    assert df.label.dtype == df.missing.dtype == object
+    assert df.label.tolist() == [None, "", "α"] and df.missing.tolist() == [None] * 3
+    assert df.flag.tolist() == [None, False, True]
+    assert df.score.dtype == np.float32
+    np.testing.assert_array_equal(df.score, [np.nan, np.nan, 1.5])
+    projected = read_table(tmp_path, columns=["missing", "label"])
+    pd.testing.assert_frame_equal(projected, df[["missing", "label"]])
+    assert json.loads(projected.label.to_json(orient="values")) == [None, "", "α"]
 
 
 def test_nan_is_null_only_in_nullable_columns(tmp_path):
@@ -716,8 +742,8 @@ def test_fixture_tables(fixture_protein, real_run):
         want = sorted((c["pocket"], c["ligand"], c["mode"], np.float32(c["affinity"]), np.float32(c["lb"]),
                        np.float32(c["ub"])) for c in combined_rows(real_run))
         assert got == want
-        assert list(zip(modes.ligand_idx, modes.pocket, modes["mode"])) == sorted(
-            zip(modes.ligand_idx, modes.pocket, modes["mode"]))
+        assert list(zip(modes.ligand_idx, modes.pocket, modes["mode"], strict=False)) == sorted(
+            zip(modes.ligand_idx, modes.pocket, modes["mode"], strict=False))
         for m in modes.itertuples():
             assert (m.block_offset, m.block_length) == r.block_range(m.ligand_idx, m.pocket)
             block = r.modes(m.ligand_idx, m.pocket)
@@ -802,7 +828,9 @@ def test_best_pose_ties(tmp_path):
     assert pairs.vina.tolist() == [-7.0, -8.0, -7.0, -9.5]
     assert pairs.sort_values("top_offset").index.tolist() == [3, 1, 0, 2]  # -9.5, -8.0, then -7.0 by ligand_idx
     runs = read_table(staged["tables/pocket_runs/P.parquet"])
-    assert list(zip(runs.ligand_idx, runs.pocket)) == [(0, 1), (0, 2), (1, 2), (1, 3), (2, 1), (3, 1), (3, 3)]
+    assert list(zip(runs.ligand_idx, runs.pocket, strict=False)) == [
+        (0, 1), (0, 2), (1, 2), (1, 3), (2, 1), (3, 1), (3, 3)
+    ]
     with posefile.Reader(staged["poses/P.poses"]) as r:
         assert r.modes(0, 3) is None and r.modes(2, 2) is None
     pw.cleanup()
@@ -891,7 +919,7 @@ def test_rejected_add_run_changes_nothing(tmp_path, bad):
         pw.add_run(1, "b", 1, fake_output([-5.0]), "ok", seed=1)
         staged = pw.finalize(fake_sdf)
         modes = read_table(staged["tables/modes/P.parquet"])
-        assert list(zip(modes.ligand_idx, modes["mode"], modes.affinity)) == [(1, 1, -5.0)]
+        assert list(zip(modes.ligand_idx, modes["mode"], modes.affinity, strict=False)) == [(1, 1, -5.0)]
         pairs = read_table(staged["tables/pairs/P.parquet"])
         assert pairs.ligand_idx.tolist() == [1] and pw.summary["n_with_pose"] == 1
         with posefile.Reader(staged["poses/P.poses"]) as r:

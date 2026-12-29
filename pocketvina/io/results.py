@@ -84,16 +84,9 @@ def _sql_list(strings: Iterable[str]) -> str:
     return "[" + ", ".join(_sql_str(s) for s in strings) + "]"
 
 
-def _concat(parts: List[pa.Table]) -> pa.Table:
-    try:
-        return pa.concat_tables(parts, promote_options="permissive")
-    except TypeError:  # pyarrow < 14
-        return pa.concat_tables(parts, promote=True)
-
-
 def _read_parts(files: List[str], columns: Optional[List[str]] = None) -> pd.DataFrame:
     parts = [pq.read_table(f, columns=columns, partitioning=None).replace_schema_metadata(None) for f in files]
-    return (parts[0] if len(parts) == 1 else _concat(parts)).to_pandas()
+    return tables._parts_to_frame(parts)
 
 
 class Results:
@@ -185,10 +178,9 @@ class Results:
         columns = list(columns) if columns is not None else None
         files = self._part_files(name, protein)
         if not files:
-            empty = schema.empty_table() if schema is not None else pa.table({})
-            return (empty.select(columns) if columns is not None else empty).to_pandas()
+            return tables._empty_frame(schema if schema is not None else pa.schema([]), columns)
         parts = [pq.read_table(f, columns=columns, partitioning=None) for f in files]
-        return (parts[0] if len(parts) == 1 else _concat(parts)).to_pandas()
+        return tables._parts_to_frame(parts)
 
     def ligands(self, columns: Optional[List[str]] = None) -> pd.DataFrame:
         return self.table("ligands", columns=columns)
@@ -289,6 +281,7 @@ class Results:
                              f"ORDER BY vina, protein_id, ligand_idx LIMIT {operator.index(n)}").df()
         finally:
             con.close()
+        df = tables._normalize_strings(df)
         df["ligand_efficiency"] = self._ligand_efficiency(df)
         return df[list(BEST_SCORES_COLUMNS)], total
 
@@ -363,8 +356,7 @@ class Results:
         columns = list(columns) if columns is not None else None
         files = self._posebusters_files(protein)
         if not files:
-            empty = tables.POSEBUSTERS.empty_table()
-            return (empty.select(columns) if columns is not None else empty).to_pandas()
+            return tables._empty_frame(tables.POSEBUSTERS, columns)
         return _read_parts(files, columns)
 
     def posebusters_checks(self, protein: str) -> List[str]:
@@ -427,7 +419,7 @@ class Results:
                                   file_row_number = true) AS r
                 LEFT JOIN (VALUES {file_pos}) AS f(filename, file_pos) ON f.filename = r.filename
                 QUALIFY row_number() OVER (PARTITION BY {key} ORDER BY f.file_pos, r.file_row_number) = 1
-            ) AS b ON {" AND ".join(f"b.{k} = p.{j}" for k, j in zip(PB_KEY, PB_JOIN))}"""
+            ) AS b ON {" AND ".join(f"b.{k} = p.{j}" for k, j in zip(PB_KEY, PB_JOIN, strict=False))}"""
             pb_status, pb_valid = "coalesce(b.pb_status, p.pb_status)", "b.pb_valid"
         else:
             pb_join, pb_status, pb_valid = "", "p.pb_status", "CAST(NULL AS BOOLEAN)"

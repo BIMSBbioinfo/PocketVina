@@ -174,11 +174,11 @@ def test_wheel_contents(tmp_path):
     assert VIEWER_FILES <= names and not any("viewer/upstream" in n for n in names)
     assert z_bytes(whl, "pocketvina/viewer/molstar-pv-5.13.1/molstar-pv.js") == (
         PACKAGE_DIR / "viewer" / "molstar-pv-5.13.1" / "molstar-pv.js").read_bytes()
-    for unwanted in (".bin", "boost_1_77_0", "p2rank_2.5", "QuickVina2", "pocketvina/lib/", "pocketvina/main/",
-                     "Makefile", "wrapcl.cpp", "tests/", "example/"):
+    for unwanted in (".bin", "boost_1_", ".boost-build-", "p2rank_2.5", "QuickVina2", "pocketvina/lib/",
+                     "pocketvina/main/", "Makefile", "wrapcl.cpp", "tests/", "example/"):
         assert not any(unwanted in n for n in names), unwanted
     assert "[console_scripts]\npocketvina = pocketvina.cli:main" in entry_points
-    assert f"Version: {VERSION}" in meta and "Requires-Python: >=3.9" in meta
+    assert f"Version: {VERSION}" in meta and "Requires-Python: >=3.12" in meta
     # the licences (PEP 639): the expression, and each text in .dist-info/licenses/ under its path in the source
     assert f"License-Expression: {LICENSE_EXPRESSION}" in meta.splitlines()
     assert {line.split(": ", 1)[1] for line in meta.splitlines() if line.startswith("License-File: ")} == set(
@@ -186,16 +186,13 @@ def test_wheel_contents(tmp_path):
     for name in LICENSE_FILES:
         assert z_bytes(whl, f"pocketvina-{VERSION}.dist-info/licenses/{name}") == (REPO_ROOT / name).read_bytes()
     requires = {line.split(": ", 1)[1] for line in meta.splitlines() if line.startswith("Requires-Dist: ")}
-    assert {"numpy", "pandas<3", "rdkit", "openbabel-wheel", "pyarrow", "duckdb", "click", "tqdm"} <= requires
-    assert 'tomli; python_version < "3.11"' in requires
-    # PoseBusters and the viewers are dependencies since 0.2; the bust and viz extras are empty (old commands work)
-    assert {"posebusters", "py3Dmol", 'molviewspec; python_version >= "3.10"'} <= requires
+    assert {"numpy", "pandas>=3.1.2", "rdkit", "openbabel-wheel", "pyarrow>=23",
+            "duckdb", "click", "tqdm"} <= requires
+    assert "openbabel" not in requires
+    assert not any(r.startswith("tomli") for r in requires)
+    assert {"posebusters", "py3Dmol", "molviewspec"} <= requires
     assert not any(r.endswith(('extra == "bust"', 'extra == "viz"')) for r in requires)
-    # Meeko's PyPI package declares no dependencies: the extra brings what importing it needs, and a Meeko that
-    # imports on Python 3.9 (0.8 does not)
-    assert {f'{dist}; extra == "meeko"' for dist in ("scipy", "gemmi")} <= requires
-    assert {'meeko; python_version >= "3.10" and extra == "meeko"',
-            'meeko<0.8; python_version < "3.10" and extra == "meeko"'} <= requires
+    assert {f'{dist}; extra == "meeko"' for dist in ("meeko", "scipy", "gemmi")} <= requires
     extras = {line.split(": ", 1)[1] for line in meta.splitlines() if line.startswith("Provides-Extra: ")}
     assert extras == {"bust", "viz", "meeko", "app", "dev", "docs", "mac", "nvidia", "amd"}
     from packaging.requirements import Requirement

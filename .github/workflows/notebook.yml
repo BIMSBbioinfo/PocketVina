@@ -3,7 +3,7 @@ name: Notebook
 # Runs notebooks/quickstart_colab.ipynb from start to end on Colab's Python (tests/test_notebook.py): headless with
 # nbclient, the fake engine (tests/fake_engine.py) instead of the GPU and the fixture P2Rank pockets of tests/data
 # instead of P2Rank. notebooks/atlas_colab.ipynb runs too, on the Atlas fixture of tests/data instead of the internet.
-# ci.yml runs the same test on Python 3.9 to 3.12. Only on main (when a notebook or what it runs changes), v* tags and
+# ci.yml runs the same test on Python 3.12 to 3.14. Only on main (when a notebook or what it runs changes), v* tags and
 # manual runs.
 on:
   push:
@@ -17,6 +17,7 @@ on:
       - "tests/test_notebook.py"
       - "tests/data/**"
       - "pyproject.toml"
+      - ".github/constraints.txt"
       - "setup.py"
       - ".github/workflows/notebook.yml"
   workflow_dispatch:
@@ -39,8 +40,12 @@ jobs:
         with:
           python-version: "3.13"  # Colab's (github.com/googlecolab/backend-info)
           cache: pip
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: |
+            pyproject.toml
+            .github/constraints.txt
       - name: Install pocketvina with the notebook's extras
-        run: python -m pip install ".[bust,viz,dev]" "setuptools>=77"
+        run: |
+          python -m pip install -c .github/constraints.txt ".[bust,viz,dev]"
+          python -m pip check
       - name: Run the notebook
         run: python -m pytest tests/test_notebook.py -m "not gpu" -v

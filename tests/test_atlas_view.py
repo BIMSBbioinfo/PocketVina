@@ -73,7 +73,7 @@ def top_hits(atlas, protein):
     """(the protein's rows best first, its rows of drugs, its Top hits): as the Atlas site's protein page lists them,
     the drugs whose highest-affinity pose is PoseBusters-valid (pb 0)."""
     raw = atlas._protein_json(protein)
-    rows = [dict(zip(raw["columns"], r)) for r in raw["rows"]]
+    rows = [dict(zip(raw["columns"], r, strict=False)) for r in raw["rows"]]
     drugs = [r for r in rows if not r["flags"] & NON_DRUG]
     return rows, drugs, [r for r in drugs if r["pb"] == 0]
 
@@ -104,7 +104,7 @@ def test_select_poses(atlas, atlas_dir, which, pocket, mode):
                                                                                                     r.mode)).mode))
         elif mode <= len(records[k]):
             want.append((k, mode))
-    assert list(zip(sel.poses["pocket"], sel.poses["mode"])) == want
+    assert list(zip(sel.poses["pocket"], sel.poses["mode"], strict=False)) == want
     for p in sel._poses:
         record = records[p.pocket][p.mode - 1]
         assert p.model == pdbqt.model(blocks[p.pocket], p.mode) and p.vina == pytest.approx(record.affinity)
@@ -317,7 +317,7 @@ def test_show_page_data(atlas, atlas_dir, tmp_path, monkeypatch, capsys):
     assert data["initial"] == {"protein": ABL1, "ligand": None, "view": "best", "pocket": None, "mode": None,
                                "allModes": False, "show": [1, 2, 3, 4, 5], "userShow": False, "tab": "top"}
     checks = atlas.meta["pb_checks"]
-    for item, row in zip(prot["rows"], hits):
+    for item, row in zip(prot["rows"], hits, strict=False):
         _, blocks, top = stored(atlas, atlas_dir, ABL1, row["pvl"])
         assert (item["lig"], item["rank"], item["vina"], item["pocket"], item["mode"]) == (
             row["cidx"], drugs.index(row) + 1, row["vina"], row["pocket"], row["mode"])
@@ -487,7 +487,7 @@ def test_show_chembl_strict_counts_salt_forms(atlas, atlas_dir, tmp_path, caplog
     page, before = made._page(EGFR, None)["proteins"][0], atlas._page(EGFR, None)["proteins"][0]
     rec = chembl_file(atlas_dir, f"proteins/{EGFR}.json.gz")["d"][PAIR[1]]
     moa_card = CHEMBL_URL.format(rec.get("mc") or rec["xp"][0])  # the record's mechanism, else the parent
-    for item, was in zip(page["rows"], before["rows"]):
+    for item, was in zip(page["rows"], before["rows"], strict=False):
         if item["lig"] == pair.row["cidx"]:
             first = item["topValues"][0]
             assert (first["text"], first["href"], first["strong"]) == ("MoA", moa_card, True) and "mut" not in first

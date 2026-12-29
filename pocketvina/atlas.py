@@ -346,13 +346,13 @@ class _Drugs:
         annotated = annotated.rename(columns={"parent_smiles": "parent_smiles_annotated"})
         entries = entries.merge(annotated, on="catalog_id", how="left")
         entries["landing"] = [self._landing(p, d, q) for p, d, q in
-                              zip(entries["pvl_id"], entries["docked_as"], entries["parent_pvl_id"])]
+                              zip(entries["pvl_id"], entries["docked_as"], entries["parent_pvl_id"], strict=False)]
         self.entries = entries.set_index("catalog_id", drop=False)
         self._text: Dict[str, List[_Match]] = defaultdict(list)  # identifier (case-folded) -> matches
         self._smiles: Dict[str, List[_Match]] = defaultdict(list)  # SMILES as written -> matches
         self._blocks: Dict[str, List[_Match]] = defaultdict(list)  # first block of an InChIKey -> matches
         self._canonical: Optional[Dict[str, List[_Match]]] = None
-        for pvl, name in zip(self.pages["pvl_id"], self.pages["name"]):
+        for pvl, name in zip(self.pages["pvl_id"], self.pages["name"], strict=False):
             self._add(0, pvl, pvl, field="PVL ID")
             self._add(1, name, pvl, field="page name")
         chembl: Dict[str, List[Tuple[bool, Optional[str]]]] = defaultdict(list)
@@ -683,7 +683,7 @@ class Atlas:
 
             table = pq.read_table(self.source.file("tables/proteins.parquet"), columns=["uniprot", "hgnc"])
             hgnc: Dict[str, List[str]] = defaultdict(list)
-            for u, h in zip(table.column("uniprot").to_pylist(), table.column("hgnc").to_pylist()):
+            for u, h in zip(table.column("uniprot").to_pylist(), table.column("hgnc").to_pylist(), strict=False):
                 for one in _split(h, ";"):
                     hgnc[one.upper()].append(str(u))
             self._hgnc = dict(hgnc)
@@ -905,12 +905,13 @@ class Atlas:
         """PVL ID -> drug name, from tables/compounds.parquet (200 KB) or from the drug identifiers if those are
         loaded already."""
         if self._drugs is not None:
-            return dict(zip(self._drugs.pages["pvl_id"], self._drugs.pages["name"]))
+            return dict(zip(self._drugs.pages["pvl_id"], self._drugs.pages["name"], strict=False))
         if self._page_names is None:
             import pyarrow.parquet as pq
 
             table = pq.read_table(self.source.file("tables/compounds.parquet"), columns=["pvl_id", "name"])
-            self._page_names = dict(zip(table.column("pvl_id").to_pylist(), table.column("name").to_pylist()))
+            self._page_names = dict(zip(table.column("pvl_id").to_pylist(),
+                                        table.column("name").to_pylist(), strict=False))
         return self._page_names
 
     # --- scores ----------------------------------------------------------------------------------------------------
@@ -1304,9 +1305,9 @@ class Atlas:
         from .workspace import _initial, _page_sas, ligand_svg
 
         data = self._protein_json(uniprot)
-        rows = [dict(zip(data["columns"], r)) for r in data["rows"]]  # best first
+        rows = [dict(zip(data["columns"], r, strict=False)) for r in data["rows"]]  # best first
         drugs = [row for row in rows if not int(row["flags"] or 0) & NON_DRUG]
-        rank_of = dict(zip((row["cidx"] for row in drugs), _ranks([row["vina"] for row in drugs])))
+        rank_of = dict(zip((row["cidx"] for row in drugs), _ranks([row["vina"] for row in drugs]), strict=False))
         hits = [row for row in drugs if _int(row["pb"]) == 0]
         listed = list(hits[:max_ligands] if max_ligands is not None else hits)
         if pair is not None and all(row["cidx"] != pair.row["cidx"] for row in listed):
@@ -1345,7 +1346,7 @@ class Atlas:
             drugs_of_rows = [future.result() for future in later[3:]]
         checks, statuses = list(self.meta.get("pb_checks") or []), list(self.meta.get("pb_status") or [])
         items, ligands = [], {}
-        for row, (blocks, top), (info, across) in zip(listed, poses, drugs_of_rows):
+        for row, (blocks, top), (info, across) in zip(listed, poses, drugs_of_rows, strict=False):
             pockets = []
             for k, block in enumerate(blocks, 1):
                 modes = pdbqt.parse_modes(block) if block else []

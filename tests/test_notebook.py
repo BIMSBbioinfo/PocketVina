@@ -90,8 +90,8 @@ def test_notebook_is_valid_short_and_clean(notebook):
     assert [_tag(c) for c in _code_cells(notebook)] == CODE_TAGS
     for cell in _code_cells(notebook):
         assert cell.outputs == [] and cell.execution_count is None, f"stored outputs in the {_tag(cell)} cell"
-        # Python 3.9 syntax (the oldest Python PocketVina supports), no IPython magics or shell escapes
-        ast.parse(cell.source, feature_version=(3, 9))
+        # Python 3.12 syntax (the oldest Python PocketVina supports), no IPython magics or shell escapes
+        ast.parse(cell.source, feature_version=(3, 12))
         assert len(cell.source.splitlines()) <= MAX_CODE_LINES, _tag(cell)
     assert notebook.metadata["accelerator"] == "GPU"  # Colab opens it on a GPU runtime
     assert notebook.metadata["kernelspec"]["name"] == "python3"
@@ -329,7 +329,7 @@ def test_atlas_notebook_is_valid_short_and_clean(atlas_notebook):
     assert [_tag(c) for c in _code_cells(nb)] == ATLAS_CODE_TAGS
     for cell in _code_cells(nb):
         assert cell.outputs == [] and cell.execution_count is None, f"stored outputs in the {_tag(cell)} cell"
-        ast.parse(cell.source, feature_version=(3, 9))
+        ast.parse(cell.source, feature_version=(3, 12))
         assert len(cell.source.splitlines()) <= MAX_CODE_LINES, _tag(cell)
     assert "accelerator" not in nb.metadata  # no GPU: Colab's default runtime
     assert nb.metadata["kernelspec"]["name"] == "python3"

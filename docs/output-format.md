@@ -34,7 +34,10 @@ replace the run. You can change the GPUs, the temp folder and the timeouts.
 
 ### pandas
 
-`Results` gives you the tables as pandas DataFrames. Open a results folder:
+`Results` returns pandas DataFrames. Text columns in result tables have
+`object` dtype. Missing text is `None` and an empty string stays `""`.
+
+Open a results folder:
 
 ```python
 from pocketvina.io.results import Results

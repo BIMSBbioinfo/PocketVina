@@ -416,13 +416,13 @@ class Selection:
             finally:
                 pool.close()
         rows = []
-        for p, result in zip(self._poses, results):
+        for p, result in zip(self._poses, results, strict=False):
             row = {"pocket": p.pocket, "mode": p.mode, "vina": p.vina, "pb_valid": None, "pb_status": None,
                    "failed_checks": None, **{n: None for n in names}}
             if "values" in result:
-                failed = [n for n, v in zip(names, result["values"]) if v is False]
+                failed = [n for n, v in zip(names, result["values"], strict=False) if v is False]
                 row.update(pb_valid=not failed, pb_status="invalid" if failed else "valid",
-                           failed_checks=", ".join(failed) or None, **dict(zip(names, result["values"])))
+                           failed_checks=", ".join(failed) or None, **dict(zip(names, result["values"], strict=False)))
             else:
                 row["pb_status"] = result.get("status", "error")
                 logger.warning("%s pocket %d mode %d: not checked (%s): %s", self.name, p.pocket, p.mode,

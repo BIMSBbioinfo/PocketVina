@@ -175,5 +175,4 @@ With `--pocket` and `--mode`, it saves another pose, here mode 3 of pocket 2:
 pocketvina show --results results --protein 1fbl --ligand molecule1 --pocket 2 --mode 3 --out pose2.html
 ```
 
-Unlike the 3D page, these views load the viewer from the internet. Mol\* needs Python 3.10 or later, so on
-Python 3.9 py3Dmol is used.
+Unlike the 3D page, these views load the viewer from the internet.
