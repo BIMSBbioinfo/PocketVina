@@ -16,10 +16,8 @@ from rdkit.Chem import AllChem
 # PocketVina and configuration classes
 from pocketvina import PocketVinaGPU, PocketVinaConfig, P2RankConfig, PocketConfig
 
-from spyrmsd.molecule import Molecule
-from spyrmsd.rmsd import rmsdwrapper
-
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
+from benchmark.utils.rmsd import compute_symmetry_rmsd
 from benchmark.utils.utils import TopologyBuilder, append_summary_to_csv, target_coverage
 
 # Parse command-line arguments.
@@ -233,44 +231,6 @@ def main_conversion(testset_file: str):
 ###############################################
 #             DOCKING & RMSD MODULE           #
 ###############################################
-
-def load_molecule_from_sdf_for_docking(file_path: str):
-    """Load a molecule from an SDF file for docking (as reference), with error handling."""
-    supplier = Chem.SDMolSupplier(file_path, removeHs=False, sanitize=False)
-    mol = next(iter(supplier), None)
-    if mol is None:
-        print(f"Error: Could not read molecule from {file_path}")
-        return None
-    try:
-        Chem.SanitizeMol(mol, sanitizeOps=Chem.SanitizeFlags.SANITIZE_ALL)
-    except (Chem.KekulizeException, Chem.AtomValenceException):
-        print(f"Warning: Issue sanitizing {file_path}.")
-    try:
-        mol = Chem.RemoveHs(mol, implicitOnly=False, updateExplicitCount=True, sanitize=True)
-    except Exception as e:
-        print(f"Error removing hydrogens from {file_path}: {e}")
-    return mol
-
-def compute_symmetry_rmsd(ref_file: str, cand_file: str, protein_file: str):
-    """
-    Compute the symmetry-corrected RMSD between two SDF molecules.
-    Returns a tuple: (rmsd, None, None)
-    """
-    try:
-        ref_rdmol = load_molecule_from_sdf_for_docking(ref_file)
-        cand_rdmol = load_molecule_from_sdf_for_docking(cand_file)
-        if ref_rdmol is None or cand_rdmol is None:
-            print(f"Skipping RMSD for {cand_file} due to loading failure.")
-            return None
-        ref_mol = Molecule.from_rdkit(ref_rdmol)
-        cand_mol = Molecule.from_rdkit(cand_rdmol)
-        ref_mol.strip()
-        cand_mol.strip()
-        rmsd_value = rmsdwrapper(ref_mol, cand_mol, symmetry=True, minimize=False)
-        return rmsd_value[0], None, None
-    except Exception as e:
-        print(f"Error computing RMSD for {cand_file}: {e}")
-    return None
 
 def convert_pdbqt_to_sdf(pdbqt_file: str, sdf_output: str):
     """Convert a pdbqt file to SDF using Open Babel."""

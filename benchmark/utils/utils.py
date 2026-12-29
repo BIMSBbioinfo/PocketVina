@@ -2,8 +2,8 @@ from typing import Dict, Tuple, Union
 import csv
 import json
 import os
+
 import numpy as np
-import networkx as nx
 from rdkit import Chem
 from rdkit.Chem import GetMolFrags, FragmentOnBonds
 from rdkit.Chem.rdPartialCharges import ComputeGasteigerCharges
@@ -175,75 +175,33 @@ class TopologyBuilder:
 
         if len(rotatable_bond_idx_list) != 0:
             splitted_mol = FragmentOnBonds(mol, rotatable_bond_idx_list, addDummies=False)
-            splitted_mol_list = list(GetMolFrags(splitted_mol, asMols=True, sanitizeFrags=False))
+            fragments = list(GetMolFrags(splitted_mol, asMols=True, sanitizeFrags=False))
         else:
-            splitted_mol_list = [mol]
+            fragments = [mol]
 
-        num_fragments = len(splitted_mol_list)
+        # Keep the first largest fragment as root and the others in their original order.
+        root = max(range(len(fragments)), key=lambda i: fragments[i].GetNumAtoms())
+        fragments.insert(0, fragments.pop(root))
+        torsion_tree = []
+        for fragment in fragments:
+            atoms = []
+            for atom in fragment.GetAtoms():
+                atoms.append({
+                    'sdf_atom_idx': atom.GetIntProp('sdf_atom_idx'),
+                    'atom_name': atom.GetProp('atom_name'),
+                    'residue_name': atom.GetProp('residue_name'),
+                    'chain_idx': atom.GetProp('chain_idx'),
+                    'residue_idx': atom.GetIntProp('residue_idx'),
+                    'x': atom.GetDoubleProp('x'),
+                    'y': atom.GetDoubleProp('y'),
+                    'z': atom.GetDoubleProp('z'),
+                    'charge': atom.GetDoubleProp('charge'),
+                    'atom_type': atom.GetProp('atom_type'),
+                })
+            torsion_tree.append(atoms)
 
-        # 1. Find fragment as the root node
-        num_fragment_atoms_list = [0] * num_fragments
-        for fragment_idx in range(num_fragments):
-            fragment = splitted_mol_list[fragment_idx]
-            num_atoms = fragment.GetNumAtoms()
-            num_fragment_atoms_list[fragment_idx] = num_atoms
-
-        root_fragment_idx = np.argmax(num_fragment_atoms_list)
-
-        # 2. Build torsion tree
-
-        # 2-1. Add atom info into nodes
-        torsion_tree = nx.Graph()
-        node_idx = 0
-        root_fragment = splitted_mol_list[root_fragment_idx]
-        num_root_atoms = root_fragment.GetNumAtoms()
-        atom_info_list = [dict()] * num_root_atoms
-        for root_atom_idx in range(num_root_atoms):
-            root_atom = root_fragment.GetAtomWithIdx(root_atom_idx)
-            atom_info_dict = {}
-            atom_info_dict['sdf_atom_idx'] = root_atom.GetIntProp('sdf_atom_idx')
-            atom_info_dict['atom_name'] = root_atom.GetProp('atom_name')
-            atom_info_dict['residue_name'] = root_atom.GetProp('residue_name')
-            atom_info_dict['chain_idx'] = root_atom.GetProp('chain_idx')
-            atom_info_dict['residue_idx'] = root_atom.GetIntProp('residue_idx')
-            atom_info_dict['x'] = root_atom.GetDoubleProp('x')
-            atom_info_dict['y'] = root_atom.GetDoubleProp('y')
-            atom_info_dict['z'] = root_atom.GetDoubleProp('z')
-            atom_info_dict['charge'] = root_atom.GetDoubleProp('charge')
-            atom_info_dict['atom_type'] = root_atom.GetProp('atom_type')
-
-            atom_info_list[root_atom_idx] = atom_info_dict
-
-        torsion_tree.add_node(node_idx, atom_info_list=atom_info_list)
-        node_idx += 1
-
-        for fragment_idx in range(num_fragments):
-            if fragment_idx == root_fragment_idx:
-                continue
-            else:
-                fragment = splitted_mol_list[fragment_idx]
-                num_fragment_atoms = fragment.GetNumAtoms()
-                atom_info_list = [dict()] * num_fragment_atoms
-                for atom_idx in range(num_fragment_atoms):
-                    atom = fragment.GetAtomWithIdx(atom_idx)
-                    atom_info_dict = {}
-                    atom_info_dict['sdf_atom_idx'] = atom.GetIntProp('sdf_atom_idx')
-                    atom_info_dict['atom_name'] = atom.GetProp('atom_name')
-                    atom_info_dict['residue_name'] = atom.GetProp('residue_name')
-                    atom_info_dict['chain_idx'] = atom.GetProp('chain_idx')
-                    atom_info_dict['residue_idx'] = atom.GetIntProp('residue_idx')
-                    atom_info_dict['x'] = atom.GetDoubleProp('x')
-                    atom_info_dict['y'] = atom.GetDoubleProp('y')
-                    atom_info_dict['z'] = atom.GetDoubleProp('z')
-                    atom_info_dict['charge'] = atom.GetDoubleProp('charge')
-                    atom_info_dict['atom_type'] = atom.GetProp('atom_type')
-
-                    atom_info_list[atom_idx] = atom_info_dict
-
-                torsion_tree.add_node(node_idx, atom_info_list=atom_info_list)
-                node_idx += 1
-
-        # 2-2. Add edge info
+        # Each direction shares one bond record. Insertion order determines PDBQT branch order.
+        neighbors = [{} for _ in torsion_tree]
         num_rotatable_bonds = len(rotatable_bond_info_list)
         for edge_idx in range(num_rotatable_bonds):
             rotatable_bond_info = rotatable_bond_info_list[edge_idx]
@@ -260,8 +218,7 @@ class TopologyBuilder:
 
             begin_node_idx = None
             end_node_idx = None
-            for node_idx in range(num_fragments):
-                atom_info_list = torsion_tree.nodes[node_idx]['atom_info_list']
+            for node_idx, atom_info_list in enumerate(torsion_tree):
                 for atom_info_dict in atom_info_list:
                     if atom_info_dict['atom_name'] == begin_atom_name:
                         begin_node_idx = node_idx
@@ -276,22 +233,20 @@ class TopologyBuilder:
             if begin_node_idx is None or end_node_idx is None:
                 raise ValueError('Bugs in edge assignment code!!')
 
-            torsion_tree.add_edge(begin_node_idx,
-                                  end_node_idx,
-                                  begin_node_idx=begin_node_idx,
-                                  end_node_idx=end_node_idx,
-                                  begin_sdf_atom_idx=begin_sdf_atom_idx,
-                                  end_sdf_atom_idx=end_sdf_atom_idx,
-                                  begin_atom_name=begin_atom_name,
-                                  end_atom_name=end_atom_name)
+            edge = dict(begin_node_idx=begin_node_idx, end_node_idx=end_node_idx,
+                        begin_sdf_atom_idx=begin_sdf_atom_idx, end_sdf_atom_idx=end_sdf_atom_idx,
+                        begin_atom_name=begin_atom_name, end_atom_name=end_atom_name)
+            neighbors[begin_node_idx][end_node_idx] = edge
+            neighbors[end_node_idx][begin_node_idx] = edge
 
         self.torsion_tree = torsion_tree
+        self.neighbors = neighbors
         self.mol = mol
 
     def _deep_first_search(self, node_idx):
         if node_idx == 0:
             self.pdbqt_atom_line_list.append('ROOT\n')
-            atom_info_list = self.torsion_tree.nodes[node_idx]['atom_info_list']
+            atom_info_list = self.torsion_tree[node_idx]
             for atom_info_dict in atom_info_list:
                 atom_name = atom_info_dict['atom_name']
                 self.atom_idx_info_mapping_dict[atom_name] = self.pdbqt_atom_idx
@@ -315,7 +270,7 @@ class TopologyBuilder:
             self.pdbqt_atom_line_list.append('ENDROOT\n')
 
         else:
-            atom_info_list = self.torsion_tree.nodes[node_idx]['atom_info_list']
+            atom_info_list = self.torsion_tree[node_idx]
             for atom_info_dict in atom_info_list:
                 atom_name = atom_info_dict['atom_name']
                 if atom_name not in self.atom_idx_info_mapping_dict:
@@ -340,20 +295,17 @@ class TopologyBuilder:
 
         self.visited_node_idx_set.add(node_idx)
 
-        neighbor_node_idx_list = list(self.torsion_tree.neighbors(node_idx))
-        for neighbor_node_idx in neighbor_node_idx_list:
+        for neighbor_node_idx, edge_info in self.neighbors[node_idx].items():
             if neighbor_node_idx not in self.visited_node_idx_set:
                 temp_pdbqt_atom_idx = self.pdbqt_atom_idx
-                atom_info_list = self.torsion_tree.nodes[neighbor_node_idx]['atom_info_list']
+                atom_info_list = self.torsion_tree[neighbor_node_idx]
                 for atom_info_dict in atom_info_list:
                     atom_name = atom_info_dict['atom_name']
                     if atom_name not in self.atom_idx_info_mapping_dict:
                         self.atom_idx_info_mapping_dict[atom_name] = temp_pdbqt_atom_idx
                         temp_pdbqt_atom_idx += 1
 
-                edge_info = self.torsion_tree.edges[(node_idx, neighbor_node_idx)]
                 begin_node_idx = edge_info['begin_node_idx']
-                end_node_idx = edge_info['end_node_idx']
                 begin_atom_name = edge_info['begin_atom_name']
                 end_atom_name = edge_info['end_atom_name']
 
@@ -424,7 +376,7 @@ class TopologyBuilder:
 
         self.core_bpf_remark_line_list.append('x y z Vset r type atom\n')
 
-        root_atom_info_list = self.torsion_tree.nodes[0]['atom_info_list']
+        root_atom_info_list = self.torsion_tree[0]
         for atom_info_dict in root_atom_info_list:
             atom_info_tuple = (atom_info_dict['x'],
                                atom_info_dict['y'],
@@ -448,11 +400,7 @@ class TopologyBuilder:
         torsion_info_str = ''
         atom_info_str = ''
 
-        num_nodes = self.torsion_tree.number_of_nodes()
-        num_edges = self.torsion_tree.number_of_edges()
-
-        for node_idx in range(num_nodes):
-            atom_info_list = self.torsion_tree.nodes[node_idx]['atom_info_list']
+        for atom_info_list in self.torsion_tree:
             for atom_info_dict in atom_info_list:
                 frag_info_str += str(atom_info_dict['sdf_atom_idx'])
                 frag_info_str += ' '
@@ -460,17 +408,15 @@ class TopologyBuilder:
             frag_info_str = frag_info_str[:-1]
             frag_info_str += '\n'
 
-        edge_key_list = list(self.torsion_tree.edges.keys())
-        for edge_idx in range(num_edges):
-            edge_key = edge_key_list[edge_idx]
-            edge_info_dict = self.torsion_tree.edges[edge_key]
-            begin_sdf_atom_idx = str(edge_info_dict['begin_sdf_atom_idx'])
-            end_sdf_atom_idx = str(edge_info_dict['end_sdf_atom_idx'])
-            begin_node_idx = str(edge_info_dict['begin_node_idx'])
-            end_node_idx = str(edge_info_dict['end_node_idx'])
-
-            torsion_info_str += f'{begin_sdf_atom_idx} {end_sdf_atom_idx} {begin_node_idx} {end_node_idx}'
-            torsion_info_str += '\n'
+        # Write each undirected edge once, in node order then neighbor insertion order.
+        for node, adjacent in enumerate(self.neighbors):
+            for neighbor, edge in adjacent.items():
+                if neighbor < node:
+                    continue
+                torsion_info_str += (
+                    f"{edge['begin_sdf_atom_idx']} {edge['end_sdf_atom_idx']} "
+                    f"{edge['begin_node_idx']} {edge['end_node_idx']}\n"
+                )
 
         for atom in self.mol.GetAtoms():
             sdf_atom_idx = str(atom.GetIntProp('sdf_atom_idx'))

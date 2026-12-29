@@ -6,6 +6,8 @@
 
 - `pip install pocketvina` includes Java 21 for Linux x86_64 and Apple silicon.
   An explicit `JAVA_HOME` takes precedence. The `mac`, `nvidia` and `amd` extras are optional aliases.
+- A shared RDKit symmetry RMSD calculation is available to all four benchmark runners.
+  The topology utility no longer requires NetworkX.
 - Apple silicon wheels target macOS 14 and later. The Linux engine selects NVIDIA first, then AMD
   (experimental, untested on hardware). Set `POCKETVINA_GPU_VENDOR` to select a vendor explicitly.
 - `pocketvina setup gpu` checks the OpenCL platform, device and command queue. Ubuntu and macOS CI install the
