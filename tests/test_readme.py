@@ -59,7 +59,7 @@ def _anchors(text: str) -> set:
 
 
 def test_readme_install_is_one_line():
-    """Installation: one pip command, no OpenCL exports, extras or setup step (P2Rank is downloaded at the first run);
+    """Installation: one pip command, no OpenCL exports or mandatory setup step (P2Rank is downloaded at the first run);
     the README shows no other command or code."""
     install = _section("Installation")
     commands = [line for body in _blocks("bash", install) for line in _shell_commands(body)]
@@ -69,16 +69,31 @@ def test_readme_install_is_one_line():
     assert {m.group("lang").strip() for m in FENCE.finditer(TEXT)} == {"bash", "bibtex"}  # no examples
 
 
-def test_install_is_short():
-    """docs/installation.md: a conda environment with Java and `pip install pocketvina`; from source: clone, the same
-    environment, `pip install .`."""
-    if not INSTALLATION.is_file():
-        pytest.skip("no docs/installation.md (an sdist)")
-    pypi, source = _blocks("bash", INSTALLATION.read_text(encoding="utf-8"))[:2]
-    env = ['conda create -n pocketvina -c conda-forge python=3.11 "openjdk>=17,<26" -y', "conda activate pocketvina"]
-    assert _shell_commands(pypi) == env + ["pip install pocketvina"]
-    assert _shell_commands(source) == ["git clone https://github.com/BIMSBbioinfo/PocketVina", "cd PocketVina", *env,
-                                       "pip install ."]
+@pytest.mark.parametrize("page", [ROOT / "README.md", INSTALLATION, ROOT / "docs" / "index.md"])
+def test_automatic_install_and_platform_checks(page):
+    if not page.is_file() and SDIST:
+        pytest.skip("no docs in an sdist")
+    text = page.read_text(encoding="utf-8")
+    assert "pip install pocketvina" in text
+    if page == INSTALLATION:
+        assert _shell_commands(_blocks("bash", text)[0]) == ["pip install pocketvina"]
+        for extra in ("nvidia", "mac", "amd"):
+            assert f'pip install "pocketvina[{extra}]"' in text
+        assert "pocketvina setup gpu" in text and "POCKETVINA_GPU_VENDOR" in text
+        assert re.search(r"AMD.*untested", text)
+        for system in ("ubuntu", "macos"):
+            workflow = f"wheel-{system}.yml"
+            assert f"](https://github.com/BIMSBbioinfo/PocketVina/actions/workflows/{workflow})" in text
+            if not SDIST:
+                assert (ROOT / ".github" / "workflows" / workflow).is_file()
+    else:
+        badges = re.findall(r'<img [^>]+>', text)
+        opencl, = [badge for badge in badges if "/badge/OpenCL-" in badge]
+        assert "/badge/OpenCL-1.2%20%7C%203.0-" in opencl
+        assert "style=for-the-badge" not in opencl
+        assert 'alt="OpenCL 1.2 and 3.0"' in opencl
+        assert not any("/wheel-ubuntu.yml" in badge or "/wheel-macos.yml" in badge for badge in badges)
+        assert not any("amd" in badge.lower() for badge in badges)
 
 
 def test_docs_give_the_java_range_p2rank_runs_on():

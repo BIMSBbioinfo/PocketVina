@@ -1,82 +1,83 @@
 # Installation
 
-## Install
-
-Install PocketVina from PyPI into a new conda environment:
+## Install with pip
 
 ```bash
-conda create -n pocketvina -c conda-forge python=3.11 "openjdk>=17,<26" -y
-conda activate pocketvina
 pip install pocketvina
 ```
 
-This installs PocketVina with everything it uses, including the docking engine. P2Rank, the pocket finder, is
-downloaded into `~/.cache/pocketvina` at the first run. If you already have Python and Java 17 to 25,
-`pip install pocketvina` alone is enough. Java is needed for P2Rank.
+Starting with **0.5.0**, pip selects the wheel for your operating system and CPU. PocketVina selects an OpenCL
+GPU when it runs. For an unreleased build, [install the local wheel](#test-a-build-before-release).
 
-### From source
+| System | GPU | Hardware checks |
+| --- | --- | --- |
+| Linux x86_64 | NVIDIA | Tested on Tesla P40 |
+| macOS 14 or later, arm64 | Apple silicon | Local source build tested on a MacBook M3 |
+| Linux x86_64 | AMD | Experimental, untested on hardware |
 
-To use the latest code, or to have the example files of the [quick start](quickstart.md), install from the repository:
+On these systems, Python 3.10 or later gets Java 21 through [jdk4py](https://pypi.org/project/jdk4py/).
+On Python 3.9, provide Java 17 to 25 for P2Rank. PocketVina downloads P2Rank to the user cache on first use.
 
-```bash
-git clone https://github.com/BIMSBbioinfo/PocketVina
-cd PocketVina
-conda create -n pocketvina -c conda-forge python=3.11 "openjdk>=17,<26" -y
-conda activate pocketvina
-pip install .
-```
-
-If you are upgrading from PocketVina 0.1, run `pip uninstall pocketvina-gpu` first. See [Migrating from PocketVina 0.1](migrating.md).
+The optional spellings `pip install "pocketvina[mac]"`, `pip install "pocketvina[nvidia]"` and
+`pip install "pocketvina[amd]"` all install the same package on a given system. Leave the brackets out for
+normal use. Use the [runtime setting](#select-a-gpu-vendor) to choose a GPU vendor.
 
 ## Requirements
 
-You need:
+### Linux with NVIDIA or AMD
 
-- Linux on x86_64 with an NVIDIA GPU and its driver. The CUDA toolkit is not needed.
-- The OpenCL loader `libOpenCL.so.1`, from the package `ocl-icd-libopencl1` on Debian and Ubuntu.
-- The file `/etc/OpenCL/vendors/nvidia.icd`, which points OpenCL to the NVIDIA driver.
-- Python 3.9 or later. The Mol\* views of `pocketvina.viz` need Python 3.10 or later.
-- Java 17 to 25, for P2Rank. Java 26 and later are too new for it.
-- For the prebuilt engine, Ubuntu 22.04, Debian 12, RHEL 9 or a newer system. Google Colab works. On older systems,
-  use the [conda packages](#conda-packages) or [build the engine](#building-the-engine).
+Use Ubuntu 22.04, Debian 12, RHEL 9 or a newer x86_64 system with the GPU vendor's OpenCL driver and
+`libOpenCL.so.1` (Debian and Ubuntu package `ocl-icd-libopencl1`). The CUDA toolkit is optional.
 
-`clinfo -l`, from the package `clinfo`, must list an NVIDIA platform. If it lists none while `nvidia-smi` works,
-create the ICD file:
+On NVIDIA, `nvidia-smi` shows the GPUs and driver. On either platform, `clinfo -l` should list a GPU under
+the vendor's OpenCL platform. If the driver is missing, install the OpenCL runtime for your GPU model and OS.
+On older Linux distributions, use the [conda packages](#conda-packages) or [build the engine](#building-the-engine).
 
-```bash
-sudo mkdir -p /etc/OpenCL/vendors
-echo libnvidia-opencl.so.1 | sudo tee /etc/OpenCL/vendors/nvidia.icd
-```
+### MacBook and other Apple silicon Macs
+
+Use a native arm64 Python on macOS 14 or later. Check your interpreter with
+`python -c "import platform; print(platform.machine())"`. If it reports `x86_64`, switch to an arm64 Python
+outside Rosetta. The wheel links Apple's OpenCL 1.2 framework and includes Boost in the engine.
+Intel Macs are outside the current wheel target.
+
+## Select a GPU vendor
+
+Leave `POCKETVINA_GPU_VENDOR` unset for automatic selection. On Linux, PocketVina looks for an NVIDIA GPU
+first, then an AMD GPU. On Apple silicon it uses the Apple GPU.
+
+To test a specific vendor, set `POCKETVINA_GPU_VENDOR` to `nvidia`, `amd` or `apple` for that command.
+For example, on a Linux machine with two different GPU vendors, run `POCKETVINA_GPU_VENDOR=amd pocketvina setup gpu`.
+The check fails if the requested GPU is unavailable. Use the same prefix for `pocketvina dock` or set the variable
+before starting Python. Unset the variable or set it to `auto` to restore automatic selection.
 
 ## Check the installation
 
-These commands show whether PocketVina, P2Rank, Java and the GPU are ready.
-
-The version of PocketVina:
-
 ```bash
 pocketvina --version
+pocketvina setup gpu
 ```
 
-The P2Rank and Java that a run uses:
+The GPU check asks the installed engine to find the OpenCL platform and device and create a command queue.
+For a first docking run and a speed measurement, see [Testing a laptop GPU](gpu-sharing.md#testing-a-laptop-gpu).
+The first run also compiles the GPU kernels.
+
+To download P2Rank ahead of time and check which Java it uses, run `pocketvina setup p2rank`.
+To inspect an existing installation without downloading, run `pocketvina setup p2rank --check`.
+
+## Test a build before release
+
+Open [macOS wheel](https://github.com/BIMSBbioinfo/PocketVina/actions/workflows/wheel-macos.yml) or
+[Ubuntu wheel](https://github.com/BIMSBbioinfo/PocketVina/actions/workflows/wheel-ubuntu.yml).
+Choose a successful run for the commit you want, download the corresponding `python-dist-macos` or
+`python-dist-linux` artifact and unzip it. From that folder, install the local wheel.
+For example, the Apple silicon build of 0.5.0 uses this command.
 
 ```bash
-pocketvina setup p2rank --check
+pip install ./pocketvina-0.5.0-py3-none-macosx_14_0_arm64.whl
 ```
 
-The NVIDIA GPUs and their driver:
-
-```bash
-nvidia-smi
-```
-
-OpenCL must list the NVIDIA GPUs too:
-
-```bash
-clinfo -l
-```
-
-The first run on a GPU compiles the engine's GPU code. This takes a few seconds, once.
+For a different version or Linux, use the exact wheel filename.
+Run the checks outside a source checkout so the interpreter loads the installed package.
 
 ## Google Colab
 
@@ -87,7 +88,7 @@ PocketVina and P2Rank. After a runtime restart, it skips the steps that are done
 
 ## Docker
 
-The image holds PocketVina, Java, OpenCL, P2Rank and the web UI. The host needs the
+The Linux NVIDIA image holds PocketVina, Java, OpenCL, P2Rank and the web UI. The host needs the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/).
 
 Build the image in the folder of the repository:
@@ -116,27 +117,14 @@ Start the web UI on port 7860 (see `app/README.md`):
 docker run --gpus all -it -p 7860:7860 pocketvina python3 app/app.py
 ```
 
-## pip without conda
+## Optional Python packages
 
-You can also install PocketVina into a plain virtual environment:
-
-```bash
-python -m venv .venv && source .venv/bin/activate
-pip install pocketvina
-```
-
-Java 17 to 25 must then come from your system. This shows the Java and P2Rank that a run uses:
-
-```bash
-pocketvina setup p2rank --check
-```
-
-You can add optional extras, for example with `pip install ".[meeko]"`. The extras are `meeko` for ligands prepared
-with Meeko, `app` for the web UI in `app/`, `dev` for the tests and `docs` for these pages.
+You can combine extras, for example `pip install "pocketvina[app,meeko]"`.
+Use `meeko` for ligand preparation with Meeko, `app` for the web UI in `app/`, `dev` for tests and `docs` for these pages.
 
 ## conda packages
 
-There is no conda channel with PocketVina yet. Build the packages from `recipe/` with
+These packages target Linux x86_64. There is no conda channel with PocketVina yet. Build the packages from `recipe/` with
 [rattler-build](https://github.com/prefix-dev/rattler-build) and install them from the local folder:
 
 ```bash
@@ -156,16 +144,43 @@ conda activate pocketvina
 
 `recipe/README.md` has the details.
 
+## From source
+
+```bash
+git clone https://github.com/BIMSBbioinfo/PocketVina
+cd PocketVina
+```
+
+The checkout includes a Linux x86_64 engine. On Linux, run `pip install .`.
+On macOS, use the [native wheel](#test-a-build-before-release) for testing or
+build a Mac engine before installing from source. When upgrading from PocketVina 0.1, run
+`pip uninstall pocketvina-gpu` first. See [Migrating from PocketVina 0.1](migrating.md).
+
 ## Building the engine
 
-`pip install .` ships the prebuilt engine `pocketvina/PocketVina-GPU`. You can build your own, for an older system
-or changed code. Run `make` before `pip install .`, here with the compiler, Boost and OpenCL of conda-forge:
+This section is for developers changing the C++ engine. Wheel users can skip it.
+
+### macOS source build
+
+With the Xcode command line tools and Homebrew installed, run the following in a fresh checkout.
+
+```bash
+brew install boost
+make -C pocketvina BOOST_ROOT="$(brew --prefix boost)" STATIC_BOOST=1
+pip install .
+```
+
+For the exact Boost version and deployment target used in release wheels, see the
+[macOS workflow](https://github.com/BIMSBbioinfo/PocketVina/blob/main/.github/workflows/wheel-macos.yml).
+
+### Linux source build
+
+Here is a build with the compiler, Boost and OpenCL from conda-forge.
 
 ```bash
 conda create -n pocketvina-src -c conda-forge python=3.11 cxx-compiler make libboost-devel \
     ocl-icd ocl-icd-system opencl-headers "openjdk>=17,<26"
 conda activate pocketvina-src
-cd PocketVina
 make -C pocketvina BOOST_ROOT="$CONDA_PREFIX" OPENCL_ROOT="$CONDA_PREFIX"
 pip install .
 ```
@@ -183,10 +198,14 @@ PocketVina looks for the engine in this order:
 
 ### The engine finds no GPU
 
-The engine stops with `CL_PLATFORM_NOT_FOUND_KHR` when OpenCL does not see the NVIDIA driver. Check these causes:
+On a Mac, check the [Python architecture and OS version](#macbook-and-other-apple-silicon-macs).
+If you see an executable format error, check that you installed the arm64 wheel and that `POCKETVINA_ENGINE`
+does not point at a Linux binary.
+
+On Linux, `CL_PLATFORM_NOT_FOUND_KHR` means the loader found no OpenCL platform. Check the following.
 
 - `OCL_ICD_VENDORS` is set. Run `unset OCL_ICD_VENDORS` and remove the line from `~/.bashrc`.
-- `clinfo -l` lists no GPU. Create `/etc/OpenCL/vendors/nvidia.icd` as shown under [Requirements](#requirements).
+- `clinfo -l` lists no GPU. Check the vendor ICD in `/etc/OpenCL/vendors` and the matching driver installation.
 - conda's OpenCL loader `ocl-icd` is installed without `ocl-icd-system`. Install `ocl-icd-system`.
 - In Docker, the container was started without `--gpus all` or without the NVIDIA Container Toolkit.
 
@@ -197,8 +216,9 @@ prebuilt engine needs. Use the [conda packages](#conda-packages) or [build the e
 
 ### P2Rank does not start
 
-P2Rank needs Java 17 to 25. It runs `$JAVA_HOME/bin/java` if `JAVA_HOME` is set, and `java` on `PATH`
-otherwise. Install Java with `conda install -c conda-forge "openjdk>=17,<26"`, or load a Java module.
+P2Rank needs Java 17 to 25. PocketVina checks `JAVA_HOME` first, then the Java runtime from `jdk4py`,
+then `java` on `PATH`. If an old `JAVA_HOME` overrides the packaged runtime, run `unset JAVA_HOME` for this session.
+If you need to supply Java yourself, use `conda install -c conda-forge "openjdk>=17,<26"`, or load a Java module.
 A newer Java stops P2Rank with `Unsupported class file major version`.
 `pocketvina setup p2rank --check` shows which Java a run uses.
 

@@ -102,7 +102,8 @@ def test_python_output_dependencies_follow_pyproject(recipe):
     expected = {}
     for dep in project["dependencies"]:
         name, constraint = _spec(dep)
-        expected[CONDA_NAMES.get(name, name)] = constraint
+        if name != "jdk4py":  # conda supplies OpenJDK directly, checked below
+            expected[CONDA_NAMES.get(name, name)] = constraint
     assert {k: v for k, v in specs.items() if k in expected} == expected
     assert set(specs) - set(expected) == {"python", "openjdk", "pocketvina-engine"}
     assert specs["openjdk"] == f">={p2rank.JAVA_MIN},<{p2rank.JAVA_MAX + 1}"  # the Java check_java accepts

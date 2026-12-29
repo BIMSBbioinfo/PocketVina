@@ -20,7 +20,7 @@ from spyrmsd.molecule import Molecule
 from spyrmsd.rmsd import rmsdwrapper
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
-from benchmark.utils.utils import TopologyBuilder
+from benchmark.utils.utils import TopologyBuilder, append_summary_to_csv, target_coverage
 
 # Parse command-line arguments.
 parser = argparse.ArgumentParser(description='Search Parameters.')
@@ -376,54 +376,31 @@ def process_single_pdb_id(pdb_id: str) -> list:
                 results.append((os.path.basename(cand_sdf), os.path.basename(ref_sdf), pdb_id, rmsd_val))
     return results
 
-def process_testset(testset_file: str, limit: int = None) -> list:
-    """Read pdb_ids from a testset file and process each; return combined results."""
+def process_testset(testset_file: str, limit: int = None) -> tuple:
+    """Keep the original target list even when individual targets yield no RMSD."""
+    with open(testset_file, "r") as f:
+        pdb_ids = [line.strip() for line in f if line.strip()][:limit]
     all_results = []
-    try:
-        with open(testset_file, "r") as f:
-            pdb_ids = [line.strip() for line in f if line.strip()]
-    except Exception as e:
-        print(f"Error reading testset file {testset_file}: {e}")
-        return all_results
-    
-    for count, pdb_id in enumerate(pdb_ids):
-        if limit is not None and count >= limit:
-            break
+    for pdb_id in pdb_ids:
         print(f"Processing pdb_id: {pdb_id}")
         results = process_single_pdb_id(pdb_id)
         all_results.extend(results)
-    return all_results
+    return pdb_ids, all_results
 
-def default_converter(o):
-    if isinstance(o, (np.int64, np.int32)):
-        return int(o)
-    if isinstance(o, (np.float64, np.float32)):
-        return float(o)
-    raise TypeError(f"Object of type {o.__class__.__name__} is not JSON serializable")
-
-def append_summary_to_csv(csv_filename: str, summary_dict: dict, header_length: int):
-    """Append a summary row to the CSV file."""
-    summary_str = json.dumps(summary_dict, default=default_converter)
-    row = [""] * header_length
-    row[0] = "Summary"
-    row[-1] = summary_str
-    with open(csv_filename, "a") as f:
-        f.write("\n" + ",".join(row))
-
-def save_results_to_csv(results: list, csv_filename: str):
+def save_results_to_csv(results: list, csv_filename: str, targets: list):
     """Save results to a CSV file and append a summary dictionary at the end."""
-    if not results:
-        print("No results to save.")
-        return
     header = ["Candidate_SDF", "Reference_SDF", "pdb_id", "RMSD"]
     df = pd.DataFrame(results, columns=header)
+    best = df.groupby("pdb_id")["RMSD"].min().astype(float)
+    coverage = target_coverage(targets, best)
+    print("Target coverage:", json.dumps(coverage))
+    if not results:
+        raise ValueError("no RMSD results for any planned target, leaving existing files untouched")
     df_sorted = df.sort_values(by="RMSD", ascending=True)
     os.makedirs(os.path.dirname(csv_filename), exist_ok=True)
     df_sorted.to_csv(csv_filename, index=False)
     print(f"Results saved to CSV: {csv_filename}")
     
-    grouped = df.groupby("pdb_id")["RMSD"]
-    best = grouped.min()
     total_cases = len(best)
     best_le1 = (best <= 1).sum()
     best_le2 = (best <= 2).sum()
@@ -440,6 +417,7 @@ def save_results_to_csv(results: list, csv_filename: str):
             "p2rank_threads": args.p2rank_threads,
             "p2rank_model": args.p2rank_model
         },
+        "Target coverage": coverage,
         "Unique Number of pdb_id": total_cases,
         "Best RMSD <= 1 (%)": f"{best_le1} ({best_pct_le1:.1f}%)",
         "Best RMSD <= 2 (%)": f"{best_le2} ({best_pct_le2:.1f}%)",
@@ -450,11 +428,11 @@ def save_results_to_csv(results: list, csv_filename: str):
 
 def main_docking(testset_file: str):
     """Main routine for docking evaluation using RMSD only."""
-    results = process_testset(testset_file, limit=429)
+    targets, results = process_testset(testset_file, limit=429)
     common_base_dir = "/fast/AG_Akalin/asarigun/Arcas_Stage_1/ROOF"
     sub_output_dir = f"{args.results_dir}/posebuster/{args.p2rank_model}_prank_thread{args.p2rank_threads}/{args.box_length}_Angst/run_{args.run_number}/results"
     csv_filename = os.path.join(common_base_dir, sub_output_dir, "results.csv")
-    save_results_to_csv(results, csv_filename)
+    save_results_to_csv(results, csv_filename, targets)
 
 ###############################################
 #                MAIN PIPELINE                #

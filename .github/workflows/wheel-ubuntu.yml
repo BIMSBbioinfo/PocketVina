@@ -1,0 +1,80 @@
+name: Ubuntu wheel
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main, dev]
+    paths:
+      - "pocketvina/**"
+      - "pyproject.toml"
+      - "setup.py"
+      - "MANIFEST.in"
+      - "tests/fake_engine.py"
+      - ".github/scripts/**"
+      - ".github/workflows/wheel-*.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Linux x86_64 wheel and sdist
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu@sha256:9040fa528ca1bf83869d9572c53fa2047335e980ac5606774b369d3363d97591
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 30
+    steps:
+      - name: Install Jammy build and runtime libraries
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -euo pipefail
+          apt-get update -o APT::Update::Error-Mode=any
+          apt-get install -y --no-install-recommends git curl ca-certificates bzip2 build-essential clang opencl-c-headers \
+            python3-venv python-is-python3 libxrender1 libxext6 libfreetype6 libfontconfig1 libglib2.0-0 libgomp1
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Prepare Linux packaging tools
+        run: |
+          set -euo pipefail
+          python -m venv /opt/build
+          source /opt/build/bin/activate
+          python -m pip install build==1.3.0 setuptools==80.9.0 packaging==26.4 twine==6.1.0 wheel==0.45.1 auditwheel==6.8.2
+          echo 'patchelf==0.19.2.0 --hash=sha256:334b748164745664a9bc20cd18eca102434549131cb8e205b822a5ba464bf477' > /opt/patchelf.txt
+          python -m pip install --only-binary=:all: --require-hashes -r /opt/patchelf.txt
+          test "$(patchelf --version)" = 'patchelf 0.19.2'
+          python -m pip check
+          echo "/opt/build/bin" >> "$GITHUB_PATH"
+      - name: Build engine, sdist and wheel, bundle ocl-icd and test the installed wheel
+        run: bash .github/scripts/linux-wheel.sh
+      - name: Version = tag
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          for pattern in "pocketvina-${TAG#v}.tar.gz" "pocketvina-${TAG#v}-py3-*.whl"; do
+            if ! compgen -G "dist/$pattern" > /dev/null; then
+              echo "::error::no dist/$pattern: the tag $TAG does not match pocketvina.__version__ (pocketvina/__init__.py)"
+              exit 1
+            fi
+          done
+      - name: Checksums
+        run: |
+          {
+            echo "### Python packages"
+            echo '```'
+            (cd dist && sha256sum -- *)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-dist-linux
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90

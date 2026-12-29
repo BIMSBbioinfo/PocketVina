@@ -1,16 +1,10 @@
 """Build hook of the pocketvina wheel (its tag); the project metadata is in pyproject.toml.
 
-``pip install .`` only copies files: nothing is downloaded, compiled or installed besides the Python package. The
-docking engine ``pocketvina/PocketVina-GPU`` is a prebuilt binary shipped as package data, with the OpenCL kernel
-sources it compiles at first use (into a per-user cache, never the package). Rebuilding the engine is explicit:
-``make -C pocketvina`` before installing (see pocketvina/Makefile), or the conda package pocketvina-engine. P2Rank is
-downloaded at first use or by ``pocketvina setup p2rank``; Java 17 to 25 comes from the system or conda.
+This hook only tags the wheel. The engine is built before packaging (see pocketvina/Makefile).
+Pip resolves the dependencies in pyproject.toml. P2Rank is downloaded on first use.
 
-Since the wheel holds that binary it is not tagged ``py3-none-any`` but ``py3-none-linux_<arch>``, with the
-architecture read from the binary's ELF header: the code is pure Python, so one wheel serves every Python 3 on that
-platform (it is not a manylinux wheel: the engine needs a libOpenCL.so.1 and a glibc/libstdc++ as new as the build
-machine's). Built without the binary it is a pure ``py3-none-any`` wheel, for an engine from conda or
-``$POCKETVINA_ENGINE``.
+One wheel serves all supported Python versions on its platform. The engine is ELF on Linux, a thin arm64 Mach-O
+on macOS. Without a binary, the wheel is pure Python and needs an external engine for docking.
 """
 import os
 import sysconfig
@@ -22,12 +16,33 @@ ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pocketvina", 
 ELF_MACHINES = {62: "x86_64", 183: "aarch64"}  # ELF e_machine -> wheel platform architecture
 
 
+def _macos_platform(binary, commands: int) -> str:
+    """Read the deployment target from the arm64 executable's LC_BUILD_VERSION command."""
+    for _ in range(commands):
+        header = binary.read(8)
+        size = int.from_bytes(header[4:], "little")
+        if size < 8:
+            break
+        if int.from_bytes(header[:4], "little") == 0x32 and size >= 24:
+            platform = int.from_bytes(binary.read(4), "little")
+            major = int.from_bytes(binary.read(4), "little") >> 16
+            if platform == 1 and major >= 11:  # PLATFORM_MACOS
+                return f"macosx_{major}_0_arm64"
+            break
+        binary.seek(size - 8, 1)
+    raise ValueError("Missing macOS deployment target in the arm64 engine")
+
+
 def engine_platform(path: str) -> str:
-    """Wheel platform tag of the engine binary at ``path``: ``linux_<arch>`` for a known ELF architecture, else the
-    platform of this build."""
+    """Use the engine architecture even when the build interpreter is universal2."""
     with open(path, "rb") as f:
-        head = f.read(20)
-    if len(head) == 20 and head[:4] == b"\x7fELF":
+        head = f.read(32)
+        if head[:8] == b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01":  # MH_MAGIC_64, CPU_TYPE_ARM64
+            return _macos_platform(f, int.from_bytes(head[16:20], "little"))
+    if len(head) >= 20 and head[:4] == b"\x7fELF":
+        if sysconfig.get_platform().startswith("macosx"):
+            raise ValueError("This checkout contains a Linux engine. Install the macOS wheel or build the "
+                             "native engine first (docs/installation.md).")
         arch = ELF_MACHINES.get(int.from_bytes(head[18:20], "little" if head[5] == 1 else "big"))
         if arch:
             return f"linux_{arch}"

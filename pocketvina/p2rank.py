@@ -16,11 +16,8 @@ complete or not at all, and processes starting at the same time (e.g. SLURM arra
 ``pocketvina setup p2rank`` does the same ahead of a run, e.g. on a login node that has internet access. Nothing is
 ever written into the package directory.
 
-P2Rank 2.5.1 needs Java 17 to 25 (Java 26 and later are too new for the Groovy it bundles): its launcher runs
-``$JAVA_HOME/bin/java`` when ``JAVA_HOME`` is set, else ``java`` on ``PATH``. ``check_java()`` finds that Java the
-same way and explains how to install one.
-
-Standard library only (tqdm draws the download progress bar when asked to).
+P2Rank 2.5.1 needs Java 17 to 25. An explicit ``JAVA_HOME`` takes precedence over the jdk4py runtime
+and then ``java`` on ``PATH``. The launcher's environment and ``check_java()`` use the same selection.
 
 P2Rank is described in the `"P2Rank: machine learning based tool for rapid and accurate prediction of ligand binding
 sites from protein structure" <https://doi.org/10.1186/s13321-018-0285-8>`_ paper.
@@ -356,10 +353,31 @@ def _unpack(archive: str, dest: str) -> None:
 
 # --- Java ----------------------------------------------------------------------------------------------------------
 
+def _java_home() -> Optional[str]:
+    if os.environ.get("JAVA_HOME"):
+        return os.environ["JAVA_HOME"]
+    try:
+        from jdk4py import JAVA_HOME
+    except ImportError:
+        return None
+    return os.fspath(JAVA_HOME)
+
+
+def launcher_env() -> dict:
+    """Set JAVA_HOME only in the P2Rank subprocess, leaving the user's shell and Python session alone."""
+    env = os.environ.copy()
+    home = _java_home()
+    if home:
+        env["JAVA_HOME"] = home
+    return env
+
+
 def java_command() -> Optional[str]:
-    """The ``java`` P2Rank's launcher runs: ``$JAVA_HOME/bin/java`` when ``JAVA_HOME`` is set, else ``java`` on
-    ``PATH``; None if that does not exist."""
-    java_home = os.environ.get("JAVA_HOME")
+    """The executable P2Rank's launcher will use, or None if it is missing."""
+    return _java_executable(_java_home())
+
+
+def _java_executable(java_home: Optional[str]) -> Optional[str]:
     if java_home:
         exe = os.path.join(java_home, "bin", "java")
         return exe if os.path.isfile(exe) and os.access(exe, os.X_OK) else None
@@ -404,8 +422,8 @@ def _java_help(minimum: int) -> str:
 def check_java(minimum: int = JAVA_MIN) -> int:
     """The major version of the Java P2Rank would run; ``JavaError`` saying how to get one if it is missing, older
     than ``minimum`` or newer than ``JAVA_MAX``."""
-    java = java_command()
-    java_home = os.environ.get("JAVA_HOME")
+    java_home = _java_home()
+    java = _java_executable(java_home)
     needs = f"P2Rank needs Java {minimum} to {JAVA_MAX}"
     if java is None:
         where = (f"$JAVA_HOME is {java_home}, but {os.path.join(java_home, 'bin', 'java')} does not exist"

@@ -250,7 +250,8 @@ def predict_pockets(structure, work_dir, p2rank_config: Optional[P2RankConfig] =
            "-vis_copy_proteins", "false", "-model", cfg.model]
     try:
         # a session of its own (POSIX): the prank launcher runs Java as a child, which a stop must kill too
-        proc = subprocess.Popen(cmd, cwd=work_dir, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(cmd, cwd=work_dir, env=p2rank.launcher_env(), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors="replace",
                                 start_new_session=_PROCESS_GROUPS)
     except OSError as e:
@@ -601,7 +602,7 @@ def plan_engine_slots(config: PocketVinaConfig) -> List[Optional[str]]:
 
     Without a GPU list (no ``nvidia-smi``, e.g. in a container with the driver's OpenCL library only, or a
     ``CUDA_VISIBLE_DEVICES`` whose GPUs ``gpu.visible_gpus`` cannot match) the engines use the environment's default
-    GPU (the first of NVIDIA's OpenCL platform): ``procs_per_gpu`` slots (1 for "auto") of value None.
+    GPU (the first GPU on the selected OpenCL platform): ``procs_per_gpu`` slots (1 for "auto") of value None.
     ``ValueError`` if ``config.gpus`` names a GPU that is not visible, or is set while ``nvidia-smi`` lists none.
     """
     gpus = gpu.list_gpus()

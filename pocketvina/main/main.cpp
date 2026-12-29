@@ -54,7 +54,8 @@
 #include "tee.h"
 #include "coords.h" // add_to_output_container
 #include "main_procedure_cl.h"
-#include <experimental/filesystem>
+#include <filesystem>
+#include "wrapcl.h"
 #include "../lib/json.hpp" // Taken from https://github.com/nlohmann/json/blob/develop/single_include/nlohmann/json.hpp
 
 using boost::filesystem::path;
@@ -291,13 +292,13 @@ void do_search(model& m, const boost::optional<model>& ref, const scoring_functi
 }
 
 using json = nlohmann::json;
-void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, // m is non-const (FIXME?)
+bool main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, // m is non-const (FIXME?)
 	const std::vector<std::string>& out_names,
 	bool score_only, bool local_only, bool randomize_only, bool no_cache,
 	const grid_dims& gd, int exhaustiveness,
 	const flv& weights,
 	int cpu, int seed, int verbosity, sz num_modes, fl energy_range, 
-	tee& log, int search_depth, int thread, std::string opencl_binary_path, std::vector<std::vector<std::string>> ligand_names, int rilc_bfgs,
+	tee& log, int search_depth, int thread, std::string opencl_binary_path, int rilc_bfgs,
 	const std::string& receptor_file, int pocket_rank) {
 	
 	// Use pocket_rank as needed in your procedure
@@ -366,7 +367,7 @@ void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, /
 	done(verbosity, log);
 
 	std::vector<output_container> out_conts(ligand_num);
-	main_procedure_cl(c, ms, prec, par, corner1, corner2, seed, out_conts, opencl_binary_path, ligand_names, rilc_bfgs);
+	const bool all_ok = main_procedure_cl(c, ms, prec, par, corner1, corner2, seed, out_conts, opencl_binary_path, out_names, rilc_bfgs);
 	
 	const vec authentic_v(1000, 1000, 1000);
 	const scoring_function& sf = wt;
@@ -473,6 +474,7 @@ void main_procedure(std::vector<model>& ms, const boost::optional<model>& ref, /
 		done(verbosity, log);
 		std::cout << std::endl;
 	}
+	return all_ok;
 }
 
 struct usage_error : public std::runtime_error {
@@ -667,6 +669,7 @@ Thank you!\n";
 		info.add_options()
 			("help", bool_switch(&help), "display usage summary")
 			("help_advanced", bool_switch(&help_advanced), "display usage summary with advanced options")
+			("check-gpu", "check the OpenCL platform, GPU and command queue")
 			("version", bool_switch(&version), "display program version")
 			;
 		options_description desc, desc_config, desc_simple;
@@ -701,11 +704,6 @@ Thank you!\n";
 				return 1;
 			}
 		}
-		int pocket_rank = 1; // Default value
-		if (vm.count("pocket_rank")) {
-			pocket_rank = vm["pocket_rank"].as<int>();
-			std::cout << "Pocket rank: " << pocket_rank << std::endl;
-		}
 		if (help) {
 			std::cout << desc_simple << '\n';
 			return 0;
@@ -719,6 +717,17 @@ Thank you!\n";
 			return 0;
 		}
 
+		if (vm.count("check-gpu")) {
+			OpenCLSession session;
+			std::cout << "\nOpenCL queue ready" << std::endl;
+			return 0;
+		}
+
+		int pocket_rank = 1; // Default value
+		if (vm.count("pocket_rank")) {
+			pocket_rank = vm["pocket_rank"].as<int>();
+			std::cout << "Pocket rank: " << pocket_rank << std::endl;
+		}
 		bool search_box_needed = !score_only; // randomize_only and local_only still need the search space
 		bool output_produced = !score_only;
 		bool receptor_needed = !randomize_only;
@@ -861,19 +870,19 @@ Thank you!\n";
 			else
 				out_dir = ligand_directory + "_out";
 
-			std::experimental::filesystem::create_directory(out_dir);
+			std::filesystem::create_directory(out_dir);
 			// The ligands of one run share one random number generator, so their order changes the results.
 			// directory_iterator order depends on the file system: dock in file name order (byte-wise, as Python's
 			// sorted()) so that a fixed seed gives the same results everywhere. Only regular files (or links to
 			// them) whose name ends in ".pdbqt" are ligands; folders and other files are skipped.
 			const std::string ligand_ext = ".pdbqt";
 			std::vector<std::pair<std::string, std::string>> ligand_entries; // (file name, path)
-			for (const auto& entry : std::experimental::filesystem::directory_iterator(ligand_directory)) {
+			for (const auto& entry : std::filesystem::directory_iterator(ligand_directory)) {
 				std::string file_name = entry.path().filename().string();
 				std::error_code ec;
 				if (file_name.size() < ligand_ext.size() ||
 					file_name.compare(file_name.size() - ligand_ext.size(), ligand_ext.size(), ligand_ext) != 0 ||
-					!std::experimental::filesystem::is_regular_file(entry.status(ec)))
+					!std::filesystem::is_regular_file(entry.status(ec)))
 					continue;
 				ligand_entries.emplace_back(file_name, entry.path().string());
 			}
@@ -917,12 +926,13 @@ Thank you!\n";
 			return 1;
 		}
 
-		main_procedure(ms, ref,
+		if (!main_procedure(ms, ref,
 			out_names_valid,
 			score_only, local_only, randomize_only, false, // no_cache == false
 			gd, exhaustiveness,
 			weights,
-			cpu, seed, verbosity, max_modes_sz, energy_range, log, search_depth, thread, opencl_binary_path, ligand_names, rilc_bfgs, rigid_name, pocket_rank);
+			cpu, seed, verbosity, max_modes_sz, energy_range, log, search_depth, thread, opencl_binary_path, rilc_bfgs, rigid_name, pocket_rank))
+			return 1; // keep valid outputs, report a partial engine failure
 	}
 	catch (file_error& e) {
 		std::cerr << "\n\nError: could not open \"" << e.name.string() << "\" for " << (e.in ? "reading" : "writing") << ".\n";

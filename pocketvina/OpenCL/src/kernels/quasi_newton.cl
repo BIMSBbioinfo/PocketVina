@@ -23,7 +23,7 @@ inline float elementwise_product_sum(const float* a, const float* b) {
 	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
-inline float access_m_data(__constant float* m_data, int m_i, int m_j, int i, int j, int k) {
+inline float access_m_data(PV_READ_ONLY float* m_data, int m_i, int m_j, int i, int j, int k) {
 	return m_data[i + m_i * (j + m_j * k)];
 }
 
@@ -46,7 +46,7 @@ inline void curl_without_deriv(float* e, float v, const float epsilon_fl) {
 	}
 }
 
-float g_evaluate(			__constant	grid_cl*	g,
+float g_evaluate(			PV_READ_ONLY	grid_cl*	g,
 					const				float*		m_coords,			// double[3]
 					const				float		slope,				// double
 					const				float		v,					// double
@@ -113,7 +113,7 @@ float g_evaluate(			__constant	grid_cl*	g,
 	//const float f111 = access_m_data(g->m_data, m_i, m_j, x1, y1, z1);
 
 	int base = (x0 + m_i * (y0 + m_j * z0)) * 8;
-	__constant float* base_ptr = &g->m_data[base];
+	PV_READ_ONLY float* base_ptr = &g->m_data[base];
 
 	const float f000 = *base_ptr;
 	const float f100 = *(base_ptr + 1);
@@ -198,7 +198,7 @@ float g_evaluate(			__constant	grid_cl*	g,
 float ig_eval_deriv(						output_type_cl*		x,
 											change_cl*			g, 
 						const				float				v,
-								__constant	grids_cl*			grids,
+								PV_READ_ONLY	grids_cl*			grids,
 											m_cl*				m,
 						const				float				epsilon_fl
 ) {
@@ -366,12 +366,12 @@ void set(	const				output_type_cl* x,
 void p_eval_deriv(						float*		out,
 										int			type_pair_index,
 										float		r2,
-							__constant	pre_cl*		pre,
+							PV_READ_ONLY	pre_cl*		pre,
 					const				float		epsilon_fl
 ) {
 	const float cutoff_sqr = pre->m_cutoff_sqr;
 	if(r2 > cutoff_sqr) printf("\nkernel2: p_eval_deriv() ERROR!");
-	__constant p_m_data_cl* tmp = &pre->m_data[type_pair_index];
+	PV_READ_ONLY p_m_data_cl* tmp = &pre->m_data[type_pair_index];
 	float r2_factored = tmp->factor * r2;
 	if (r2_factored + 1 >= SMOOTH_SIZE) printf("\nkernel2: p_eval_deriv() ERROR!");
 	int i1 = (int)(r2_factored);
@@ -397,7 +397,7 @@ inline void curl(float* e, float* deriv, float v, const float epsilon_fl) {
 	}
 }
 
-float eval_interacting_pairs_deriv(			__constant	pre_cl*			pre,
+float eval_interacting_pairs_deriv(			PV_READ_ONLY	pre_cl*			pre,
 									const				float			v,
 									const				lig_pairs_cl*   pairs,
 									const			 	m_coords_cl*	m_coords,
@@ -509,8 +509,8 @@ void POT_deriv(	const					m_minus_forces* minus_forces,
 float m_eval_deriv(						output_type_cl*		c,
 										change_cl*			g,
 										m_cl*				m,
-							__constant	pre_cl*				pre,
-							__constant	grids_cl*			grids,
+							PV_READ_ONLY	pre_cl*				pre,
+							PV_READ_ONLY	grids_cl*			grids,
 					const	__global	float*				v,
 					const				float				epsilon_fl
 ) {
@@ -613,8 +613,8 @@ inline float to_norm(const change_cl* in, const int n, const int torsion_size)
 }
 
 inline int line_search_lewisoverton(					m_cl* 			m,
-										__constant 		pre_cl* 		pre,
-										__constant 		grids_cl* 		grids,
+										PV_READ_ONLY 		pre_cl* 		pre,
+										PV_READ_ONLY 		grids_cl* 		grids,
 														int 			n,
 														float* 			stp,
 														output_type_cl* x,
@@ -699,8 +699,8 @@ inline int line_search_lewisoverton(					m_cl* 			m,
 }
 
 float line_search(					 	m_cl*				m,
-							__constant	pre_cl*				pre,
-							__constant	grids_cl*			grids,
+							PV_READ_ONLY	pre_cl*				pre,
+							PV_READ_ONLY	grids_cl*			grids,
 										int					n,
 					const				output_type_cl*		x,
 					const				change_cl*			g,
@@ -747,7 +747,7 @@ bool bfgs_update(			matrix*			h,
 					const	change_cl*		p,
 					const	change_cl*		y,
 					const	float			alpha,
-					const	mis_cl*			mis,
+					const	__global mis_cl*			mis,
 					const	int				torsion_size
 ) {
 	const float yp = scalar_product(y, p, h->dim, torsion_size);
@@ -776,8 +776,8 @@ bool bfgs_update(			matrix*			h,
 void rilc_bfgs(						output_type_cl* 	x,
 								change_cl* 			g,
 								m_cl* 				m_cl_gpu,
-					__constant	pre_cl* 			p_cl_gpu,
-					__constant	grids_cl* 			ig_cl_gpu,
+					PV_READ_ONLY	pre_cl* 			p_cl_gpu,
+					PV_READ_ONLY	grids_cl* 			ig_cl_gpu,
 			const	__global	mis_cl*				mis,
 			const				int					torsion_size,
 			const				int					max_steps,
@@ -964,8 +964,8 @@ void rilc_bfgs(						output_type_cl* 	x,
 void bfgs(					output_type_cl*			x,
 								change_cl*			g,
 								m_cl*				m,
-					__constant	pre_cl*				pre,
-					__constant	grids_cl*			grids,
+					PV_READ_ONLY	pre_cl*				pre,
+					PV_READ_ONLY	grids_cl*			grids,
 			const	__global	mis_cl*				mis,
 			const				int					torsion_size,
 			const				int					max_bfgs_steps,

@@ -141,8 +141,42 @@ def test_select_errors(atlas, monkeypatch):
         atlas.select(ABL1, "nosuchdrug")
     # a row whose pose file record has no output in any pocket
     monkeypatch.setattr("pocketvina.atlas.pose_records", lambda source, records, map=map: [([None] * 5, None)])
-    with pytest.raises(ValueError, match=f"ligand '{PAIR[1]}' has no docked pose in protein '{ABL1}'"):
+    match = rf"{ABL1}/{PAIR[1]}: Atlas mode data unavailable.*Pockets with mode data: none"
+    with pytest.raises(ValueError, match=match):
         atlas.select(*PAIR)
+
+
+@pytest.mark.parametrize("lose_best", [True, False])
+def test_select_partial_archive(atlas, atlas_dir, monkeypatch, caplog, lose_best):
+    row, blocks, _ = stored(atlas, atlas_dir, *PAIR)
+    best = row["pocket"]
+    other = next(k for k in blocks if k != best)
+    lost = best if lose_best else other
+    kept = other if lose_best else best
+    intact = atlas.select(*PAIR, pocket=kept, mode="all")
+    remaining = [blocks.get(k) if k != lost else None for k in range(1, 6)]
+    monkeypatch.setattr("pocketvina.atlas.pose_records", lambda *args: [(remaining, None)])
+
+    with pytest.raises(ValueError, match=rf"mode data unavailable for scored pockets: {lost}"):
+        atlas.select(*PAIR, pocket=lost)
+    if lose_best:
+        with pytest.raises(ValueError, match="mode data unavailable"):
+            atlas.select(*PAIR)
+    else:
+        assert atlas.select(*PAIR).best_pocket == best
+    assert atlas.select(*PAIR, pocket=kept, mode="all").poses.equals(intact.poses)
+    selected = atlas.select(*PAIR, pocket="all", mode="all")
+    assert selected.unavailable_pockets == (lost,)
+    assert selected.best_pocket == best
+    assert set(selected.poses.pocket) == set(blocks) - {lost}
+    assert len(selected.poses) == sum(len(pdbqt.parse_modes(b)) for k, b in blocks.items() if k != lost)
+    assert f"scored pockets: {lost}" in caplog.text
+    assert f"unavailable for pockets {lost}" in repr(selected)
+    each = atlas.select(*PAIR, pocket="all")
+    initial = workspace._initial(each, ABL1, list(blocks))
+    assert initial["pocket"] in each.docked_pockets
+    assert initial["view"] == ("modes" if lose_best else "best")
+    assert lost not in initial["show"]
 
 
 def test_select_summary(atlas):

@@ -1185,7 +1185,8 @@ class Atlas:
         ligand: any identifier of the drug, e.g. "imatinib", its PVL ID or a catalogue number (that entry's own run,
             if the release has one).
         pocket: a pocket number (P2Rank rank), e.g. 2; None (default): the pocket of the pair's highest-affinity pose;
-            "all": every pocket that has poses.
+            "all": every pocket with readable poses. A warning and ``selection.unavailable_pockets`` identify
+            scored pockets without mode data. A missing best pocket is never replaced by a different pocket.
         mode: 1 (default): the highest-affinity mode of the pocket; 2, 3, ...: that mode; "all": every mode of the
             pocket(s).
 
@@ -1200,9 +1201,20 @@ class Atlas:
         blocks = {k: block for k, block in enumerate(all_blocks, 1) if block and pdbqt.parse_modes(block)}
         docked = sorted(blocks)
         best_pocket, best_mode = int(row["pocket"]), int(row["mode"])
-        if best_pocket not in blocks:
-            raise ValueError(f"ligand {row['pvl']!r} has no docked pose in protein {uniprot!r} (the PocketVina Atlas "
-                             f"has no poses of this pair in its pose file)")
+        # A score and a separate top SDF can survive even when the archive lacks a pocket's PDBQT modes.
+        # Unscored slots in the fixed-width pose table are normal, especially for proteins with few pockets.
+        scored = {k for k in range(1, len(all_blocks) + 1) if row.get(f"p{k}") is not None}
+        unavailable = tuple(sorted((scored | {best_pocket}) - blocks.keys()))
+        if unavailable:
+            missing = ", ".join(map(str, unavailable))
+            available = ", ".join(map(str, docked)) or "none"
+            message = (f"{uniprot}/{row['pvl']}: Atlas mode data unavailable for scored pockets: {missing}. "
+                       f"Pockets with mode data: {available}.")
+            requested = best_pocket if pocket is None else pocket
+            if not blocks or requested in unavailable:
+                raise ValueError(message)
+            if pocket == "all":
+                logger.warning("%s Returning only available pockets.", message)
         poses = _pick_poses(blocks.get, docked, pocket, mode, best_pocket, best_mode, uniprot, row["pvl"])
         has_best = any((p.pocket, p.mode) == (best_pocket, best_mode) for p in poses)
         top = top_record(self.source, pair.ref["file"], int(row["top_off"]), int(row["top_len"])) if has_best else None
@@ -1211,6 +1223,7 @@ class Atlas:
                          smiles=library or docked_smiles, smiles_docked=docked_smiles or library, pocket=pocket,
                          mode=mode, best_pocket=best_pocket, best_mode=best_mode, vina=_short(row["vina"]),
                          docked_pockets=docked, poses=poses, top_sdf=_text(top) if top else None,
+                         unavailable_pockets=unavailable,
                          source=_PairSource(self, pair))
 
     def _poses(self, rows: List[Tuple[dict, int, dict]],

@@ -13,7 +13,7 @@ int num_atom_types(int atu) {
 	}
 }
 
-const float vec_distance_sqr(const float* a, const float* b) {
+const float vec_distance_sqr(const __global float* a, const float* b) {
 	return (a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]);
 }
 
@@ -95,7 +95,7 @@ void kernel1(
 
 	for (int possibilities_i = 0; possibilities_i < relation_count; possibilities_i++) {
 		const int i = possibilities_ptr[possibilities_i];
-		const atom_cl* a = &pa->atoms[i];
+		const __global atom_cl* a = &pa->atoms[i];
 		const int t1 = a->types[atu];
 		if (t1 >= nat) continue;
 		const float r2 = vec_distance_sqr(a->coords, probe_coords);
