@@ -1,4 +1,5 @@
 """One current PoseBusters record per pose, shared by readers and the atomic writer."""
+import glob
 import os
 
 import pyarrow as pa
@@ -55,7 +56,8 @@ def _load(con, files, columns):
     raw = f"""SELECT {fields}, p._owner, p._part, r.file_row_number AS _pos
              FROM read_parquet(?, filename=true, file_row_number=true, union_by_name=true, hive_partitioning=false) r
              JOIN _pb_parts p ON r.filename = p._path"""
-    _collect(con, raw, [[f for _, f in parts]], parts, names)
+    # DuckDB expands globs even in a bound list. Join on the original filenames.
+    _collect(con, raw, [[glob.escape(f) for _, f in parts]], parts, names)
     con.unregister("_pb_parts")
     return f"SELECT {', '.join(names) or '1 AS _empty'} FROM _pb_records"
 
@@ -64,8 +66,8 @@ def install(con, files, columns=None):
     """Expose the validated checks for SQL joins in a fresh connection."""
     source = _load(con, files, columns)
     if columns is None:
-        # A caller of Results.duckdb() should only see the public columns and table names.
-        con.execute(f"CREATE TEMP TABLE posebusters AS {source} ORDER BY _part, _pos")
+        # Publish inside this in-memory database so cursor() and duplicate() can also read it.
+        con.execute(f"CREATE TABLE posebusters AS {source} ORDER BY _part, _pos")
         con.execute("DROP TABLE _pb_records")
     else:
         con.execute(f"CREATE TEMP VIEW posebusters AS {source}")

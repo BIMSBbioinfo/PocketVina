@@ -24,11 +24,16 @@ results/
     posebusters/<protein_id>.parquet  after PoseBusters checks
 ```
 
-A protein is done when its `manifest/<protein_id>.json` exists. A new run skips the done proteins.
+To resume an interrupted run, use the same inputs and output folder. PocketVina skips any protein with a
+`manifest/<protein_id>.json` file. It does not check whether the structure or pocket file has changed under the
+same name. You can change the GPUs, temporary folder and timeouts when resuming.
 
-A folder holds one run. `MANIFEST.json` keeps the settings that change the results, such as box, seed, pockets and
-P2Rank model. Docking into the folder with other settings or ligands is refused. Use a new folder, or `--force` to
-replace the run. You can change the GPUs, the temp folder and the timeouts.
+Use a **new output folder** when changing inputs, docking settings or engine versions. For example, starting
+in a fresh folder after upgrading from 0.4.9 to 0.5.0 keeps results from the two engines separate.
+
+PocketVina normally refuses changes to the ligand list or settings such as the seed, box size or P2Rank model.
+`--force` replaces the run definition in `MANIFEST.json`. If the ligand IDs and input SMILES are unchanged and
+in the same order, completed proteins stay in place even when the settings change.
 
 ## Reading results
 

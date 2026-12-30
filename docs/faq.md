@@ -16,12 +16,13 @@ results folder. This covers `Results`, `show()`, `bust()` and the commands `info
 
 ### How do I resume a run that stopped?
 
-Run the same command or code again. Proteins that are done are skipped, and all others are docked.
+For Atlas output, repeat the command or code with unchanged inputs and the same output folder.
+PocketVina skips completed proteins and docks the remaining ones.
 
 ### The run stops with "... holds another run"
 
-A results folder holds one run with one set of ligands and settings. Use a new `--out` folder, or `--force` to
-replace the run.
+Choose a new `--out` folder to rerun all proteins. With the same ligand list, `--force` can change the run
+settings while retaining completed results. See [Results directory](output-format.md#results-directory).
 
 ### The engine runs out of GPU memory
 

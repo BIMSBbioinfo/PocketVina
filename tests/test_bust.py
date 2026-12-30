@@ -443,7 +443,8 @@ def test_protein_load_budget_healthy_peer_finishes_queue(protein_load_pool):
     pool, starts = protein_load_pool(load)
     got = pool.check("protein", [lambda i=i: ("sdf", i) for i in range(15)])
     assert [g["n_heavy"] for g in got] == list(range(15))
-    assert starts.value == 2  # retry the stalled loader's pose on the healthy peer
+    # If the peer is still checking a pose at timeout, the scheduler may start a replacement.
+    assert 2 <= starts.value <= 3
 
 
 def test_protein_load_budget_payload_error_is_local(protein_load_pool):
@@ -524,6 +525,17 @@ def protein_load_clock(monkeypatch, tmp_path):
         return bust._Pool({"modules": []}, 2, (1, 2), str(tmp_path)), starts, killed
 
     return make
+
+
+def test_protein_load_budget_reuses_idle_peer(protein_load_clock):
+    # By the first worker's deadline (10 s), the peer has drained 14 poses at 0.25 s each.
+    pool, starts, killed = protein_load_clock([("timeout", 60), ("ok", 0)])
+    try:
+        got = pool.check("protein", [lambda i=i: ("sdf", i) for i in range(15)])
+        assert [g["n_heavy"] for g in got] == list(range(15))
+        assert starts == [0, 0] and len(killed) == 1
+    finally:
+        pool.close()
 
 
 def test_protein_load_budget_reserves_inflight_success(protein_load_clock):

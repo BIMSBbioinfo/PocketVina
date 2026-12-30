@@ -642,6 +642,114 @@ def _commit_poses(res, tmp_path, score, sdf):
     return block
 
 
+@pytest.mark.parametrize("first", ["pose", "reopen", "workspace", "pairs"])
+def test_forced_reimport_refreshes_ligands(res_copy, real_run, tmp_path, first):
+    r = res_copy
+    ligand = NAMES[0]
+    old = r.pose_model(PID, ligand, 1, 1)
+    r.pairs()  # cache heavy atom counts in the original order
+    if first == "reopen":
+        r.close()
+    with real_run.smiles_csv.open(newline="") as stream:
+        rows = list(csv.reader(stream))
+    rows[1], rows[2] = rows[2], rows[1]
+    swapped = tmp_path / "swapped.csv"
+    with swapped.open("w", newline="") as stream:
+        csv.writer(stream).writerows(rows)
+    import_legacy(str(real_run.root), r.path, str(swapped), force=True)
+    with Results(r.path) as fresh:
+        if first == "workspace":
+            from pocketvina.workspace import workspace_data
+
+            rows = workspace_data(r, max_ligands=1)["proteins"][0]["rows"]
+            assert rows[0]["lig"] == 1
+            assert rows[0]["le"] == round(6.3 / 26, 3)
+        if first == "pairs":
+            pd.testing.assert_frame_equal(r.pairs(), fresh.pairs())
+        assert r.pose_model(PID, ligand, 1, 1) == old == fresh.pose_model(PID, ligand, 1, 1)
+        assert r.ligand_idx(ligand) == 1 and r.ligand_id(0) == NAMES[1]
+        assert r.manifest() == fresh.manifest()
+        sdf = r.top_sdf(PID, ligand)
+        assert sdf == fresh.top_sdf(PID, ligand)
+        (top,) = sdf_records(sdf.encode())
+        assert top.GetProp("ligand_idx") == "1"
+        assert convert.same_molecule(top, real_run.smiles()[ligand])
+        pd.testing.assert_frame_equal(r.pairs(), fresh.pairs())
+        selection = r.select(PID, ligand)
+        assert selection.vina == fresh.select(PID, ligand).vina
+        exported = Path(selection.export(str(tmp_path / "selected.sdf")))
+        (mol,) = sdf_records(exported.read_bytes())
+        assert mol.GetProp("ligand_id") == ligand and mol.GetNumHeavyAtoms() == 26
+
+
+@pytest.mark.parametrize("directory", ["run[1]", "run?", "run*"])
+def test_duckdb_literal_paths(res, tmp_path, directory, monkeypatch):
+    from pocketvina import viz, workspace
+
+    # A glob would read the wrong run or both runs. Make the sibling distinguishable.
+    for name, score, valid in ((directory, -7, True), ("run1", -8, False)):
+        folder = tmp_path / name
+        shutil.copytree(res.path, folder)
+        with Results(folder) as r:
+            _commit_poses(r, tmp_path, score, b"pose\n$$$$\n")
+        write_pb_part(folder, PID, [(0, NAMES[0], 1, 1, "valid" if valid else "invalid", valid)])
+    with Results(tmp_path / directory) as r:
+        assert r.posebusters().pb_valid.tolist() == [True]
+        assert r.best_scores().vina.tolist() == [-7]
+        assert viz.table(r).vina.tolist() == [-7]
+        assert workspace._listed(r, [PID], 1, None)[0].vina.tolist() == [-7]
+        with r.duckdb() as con:
+            assert con.execute("SELECT vina, pb_valid FROM pairs WHERE best_pocket > 0").fetchall() == [(-7, True)]
+        (best,) = r.export(tmp_path / "out", what="best", fmt="csv")
+        with open(best, newline="") as stream:
+            rows = [row for row in csv.DictReader(stream) if row["vina"]]
+        assert [(float(row["vina"]), row["pb_status"]) for row in rows] == [(-7, "valid")]
+    # Force the DuckDB sort path on the multi-mode fixture.
+    large = tmp_path / directory / "many"
+    shutil.copytree(res.path, large)
+    other = tmp_path / "run1" / "many"
+    shutil.copytree(res.path, other)
+    with Results(other) as r:
+        _commit_poses(r, tmp_path, -8, b"other\n$$$$\n")
+    monkeypatch.setattr(results_mod, "_CSV_BATCH_SIZE", 2)
+    with Results(large) as r:
+        assert csv_rows(r.to_combined_csv(tmp_path / "all.csv")) == csv_rows(res.to_combined_csv(tmp_path / "ref.csv"))
+
+
+def test_checked_pairs_snapshot_shared_with_cursors(res_copy, tmp_path):
+    r = res_copy
+
+    def replace(score, valid):
+        _commit_poses(r, tmp_path, score, b"pose\n$$$$\n")
+        write_pb_part(r.path, PID, [(0, NAMES[0], 1, 1, "valid" if valid else "invalid", valid)])
+
+    replace(-7, True)
+    query = "SELECT vina, pb_valid FROM pairs WHERE ligand_idx = 0"
+    with r.duckdb() as con:
+        assert con.execute(query).fetchall() == [(-7, True)]
+        replace(-8, False)
+        with r.duckdb() as fresh:
+            assert fresh.execute(query).fetchall() == [(-8, False)]
+        assert con.execute(query).fetchall() == [(-7, True)]
+        for cursor in (con.cursor, con.duplicate):
+            with cursor() as child:
+                assert child.execute(query).fetchall() == [(-7, True)]
+                assert child.execute("SELECT pb_valid FROM posebusters").fetchall() == [(True,)]
+
+
+def test_duckdb_rejects_recommit_during_validation(res_copy, tmp_path, monkeypatch):
+    write_pb_part(res_copy.path, PID, [(0, NAMES[0], 1, 1, "valid", True)])
+    install = results_mod.pb.install
+
+    def replace_after_checks(con, files):
+        install(con, files)
+        _commit_poses(res_copy, tmp_path, -8, b"new pose\n$$$$\n")
+
+    monkeypatch.setattr(results_mod.pb, "install", replace_after_checks)
+    with pytest.raises(OSError, match="changed while opening DuckDB"):
+        res_copy.duckdb()
+
+
 @pytest.mark.parametrize("first", ["block", "sdf", "export"])
 def test_pose_reader_after_recommit(res_copy, tmp_path, first):
     """The same Results instance must read the committed file even when size and mtime match."""

@@ -5,6 +5,7 @@ being written, or was left half committed by a crash, are ignored by the DataFra
 """
 import contextlib
 import csv
+import glob
 import gzip
 import json
 import logging
@@ -74,12 +75,13 @@ def short_floats(values) -> np.ndarray:
     return arr.cast(pa.string()).cast(pa.float64()).to_numpy(zero_copy_only=False)
 
 
-def _sql_str(s: str) -> str:
-    return "'" + s.replace("'", "''") + "'"
+def _sql_path(path: str) -> str:
+    """Quote a literal Parquet path for both DuckDB globbing and the SQL string."""
+    return "'" + glob.escape(path).replace("'", "''") + "'"
 
 
 def _sql_list(strings: Iterable[str]) -> str:
-    return "[" + ", ".join(_sql_str(s) for s in strings) + "]"
+    return "[" + ", ".join(_sql_path(s) for s in strings) + "]"
 
 
 def _pb_join(files) -> tuple[str, str, str]:
@@ -151,7 +153,7 @@ def _mode_batches(path: str):
             return
     yield from _ordered_batches(f"""
         SELECT {", ".join(columns)}
-        FROM read_parquet({_sql_str(path)}, {_READ_PARQUET}, file_row_number = true)
+        FROM read_parquet({_sql_path(path)}, {_READ_PARQUET}, file_row_number = true)
         ORDER BY pocket, ligand_idx, mode, file_row_number""")
 
 
@@ -202,8 +204,15 @@ def _write_best_batch(batch: pa.RecordBatch, writer) -> None:
     writer.writerows(zip(*columns, strict=True))
 
 
-def _pose_signature(stat: os.stat_result) -> tuple[int, int, int, int]:
+def _file_signature(stat: os.stat_result) -> tuple[int, int, int, int]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _version(path: str):
+    try:
+        return _file_signature(os.stat(path))
+    except FileNotFoundError:
+        return None
 
 
 class Results:
@@ -217,14 +226,33 @@ class Results:
     def __init__(self, path):
         self.path = os.path.abspath(os.path.expanduser(os.fspath(path)))
         self._dir = ResultsDir(self.path)
+        self._readers = OrderedDict()
+        self._reader_signatures = {}
+        self._run_version = None
+        self._refresh_run()
+
+    def _run_files(self):
+        return _version(self._dir.manifest_file), _version(self._dir.ligands_file)
+
+    def _check_run(self, version):
+        if self._run_files() != version:
+            raise OSError(f"run changed while reading {self.path}, reopen the results")
+
+    def _refresh_run(self):
+        """A forced import can change what an integer ligand index means, even after close()."""
+        version = self._run_files()
+        if version == self._run_version:
+            return
         manifest = self._dir.run_manifest()
         if manifest is None:
             raise FileNotFoundError(f"not a PocketVina results directory (no MANIFEST.json): {self.path}")
         if manifest.get("format") != FORMAT:
             raise ValueError(f"{self._dir.manifest_file}: format {manifest.get('format')!r}, expected {FORMAT!r}")
+        self._check_run(version)
+        if self._readers:
+            self.close()
+        self._run_version = version
         self._manifest = manifest
-        self._readers = OrderedDict()
-        self._reader_signatures = {}
         self._ligand_ids = None  # ligand_idx -> ligand_id
         self._ligand_index = None  # ligand_id -> ligand_idx
         self._n_heavy_by_idx = None  # ligand_idx -> heavy atoms of the docked fragment
@@ -251,6 +279,7 @@ class Results:
     def manifest(self, protein: Optional[str] = None) -> dict:
         """``MANIFEST.json`` of the run, or ``manifest/<protein>.json`` of one protein."""
         if protein is None:
+            self._refresh_run()
             return dict(self._manifest)
         return self._dir.protein_manifest(self._protein(protein))
 
@@ -317,6 +346,7 @@ class Results:
         docked fragment; NaN without a pose). ``pb_status`` / ``pb_valid`` are those of the PoseBusters row of the
         highest-affinity pose (same pocket and mode), if any. ``columns`` may name these derived columns too."""
         cols = list(columns) if columns is not None else None
+        version = self._run_files() if cols is None or "ligand_efficiency" in cols else None
         if protein is not None and not isinstance(protein, str):
             protein = list(protein)  # read twice (pairs parts, then posebusters parts): a generator would be used up
         if cols is None:
@@ -330,8 +360,9 @@ class Results:
             df = self.table("pairs", protein, list(dict.fromkeys(read)))
         if cols is None or {"pb_status", "pb_valid"} & set(cols):
             df = self._with_posebusters(df, protein, need_valid=cols is not None and "pb_valid" in cols)
-        if cols is None or "ligand_efficiency" in cols:
+        if version is not None:
             df["ligand_efficiency"] = self._ligand_efficiency(df)
+            self._check_run(version)
         return df if cols is None else df[cols]
 
     def best_scores(self, protein: ProteinArg = None, top: Optional[int] = None) -> pd.DataFrame:
@@ -358,7 +389,10 @@ class Results:
         """
         from ..selection import select
 
-        return select(self, protein, ligand, pocket=pocket, mode=mode)
+        version = self._run_files()
+        selection = select(self, protein, ligand, pocket=pocket, mode=mode)
+        self._check_run(version)
+        return selection
 
     def show(self, protein=None, *, path=None, molstar: str = "inline", theme: str = "auto", height: int = 760,
              max_ligands: Optional[int] = 100):
@@ -443,11 +477,13 @@ class Results:
 
     def _n_heavy(self) -> np.ndarray:
         """Heavy atoms of the docked fragment by ligand_idx (float, NaN if unknown or 0)."""
+        self._refresh_run()  # both pairs() and the workspace use this cache
         if self._n_heavy_by_idx is None:
             lig = self.ligands(columns=["ligand_idx", "n_heavy"])
             n = np.full(len(lig), np.nan)
             n[lig["ligand_idx"].to_numpy()] = pd.to_numeric(lig["n_heavy"], errors="coerce").to_numpy(dtype=float)
             n[n <= 0] = np.nan
+            self._check_run(self._run_version)
             self._n_heavy_by_idx = n
         return self._n_heavy_by_idx
 
@@ -526,54 +562,66 @@ class Results:
         return self.table("pocket_runs", protein, columns)
 
     def duckdb(self):
-        """In-memory DuckDB connection with the views ``ligands, proteins, pockets, pocket_runs, modes, pairs`` over
-        the Parquet files of the committed proteins (as they are now: reconnect to see proteins committed later), and
-        ``posebusters`` when there are PoseBusters results (see ``posebusters``). Checks are validated and
-        copied into a temporary table at connection time. Reconnect after replacing a check file.
+        """In-memory DuckDB connection to the Parquet files of the committed proteins. With PoseBusters
+        checks, ``pairs`` and ``posebusters`` are snapshots shared by the connection and its cursors. The
+        other views read their original file lists on demand. Reconnect after replacing files or adding proteins.
 
-        The ``pairs`` view has the columns of ``pairs()``: the ``pairs`` table with ``pb_status`` / ``pb_valid`` of
+        The ``pairs`` result has the columns of ``pairs()``: the ``pairs`` table with ``pb_status`` / ``pb_valid`` of
         the PoseBusters row of the highest-affinity pose (same pocket and mode; ``pb_valid`` is NULL without one,
         also when there are no PoseBusters results) and ``ligand_efficiency`` (``-vina / n_heavy``, NULL if
         ``n_heavy`` is unknown).
         """
         import duckdb
 
+        pids = self.proteins()
         con = duckdb.connect()
         try:
             for name in TABLES:
                 if name == "pairs":
                     continue  # below: it joins the ligands and the PoseBusters results
-                files = self._part_files(name)
+                files = self._part_files(name, pids)
                 if not files:
-                    con.register(name, tables.SCHEMAS[name].empty_table())
+                    con.from_arrow(tables.SCHEMAS[name].empty_table()).create(name)
                     continue
                 # an explicit file list, not a glob: a view is re-read at every query, and a glob would then also match
                 # the parts of a protein that another process is committing (no manifest yet)
                 con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet({_sql_list(files)}, {_READ_PARQUET})")
-            pb_files = self._posebusters_files()
-            if pb_files:
-                pb.install(con, pb_files)
-            self._pairs_view(con, pb_files)
+            self._install_pairs(con, pids)
         except BaseException:
             con.close()
             raise
         return con
 
-    def _pairs_view(self, con, pb_files: List[str]) -> None:
-        """The DuckDB ``pairs`` view (see ``duckdb``): the same rows and values as ``pairs()``."""
-        files = self._part_files("pairs")
+    def _install_pairs(self, con, pids):
+        """Keep unchecked queries lazy. Freeze scores and checks together when checks exist."""
+        files = self._part_files("pairs", pids)
+        folder = os.path.join(self.path, "tables", "posebusters")
+        pb_files = []
+        if os.path.isdir(folder):
+            # The writer replaces the protein manifest last. Check the inputs on both sides
+            # of validation and materialization so a concurrent commit cannot mix revisions.
+            paths = [self._dir.manifest_file, self._dir.ligands_file, *files]
+            paths.extend(self._dir.protein_manifest_file(pid) for pid in pids)
+            paths.extend(os.path.join(folder, f"{pid}.parquet") for pid in pids)
+            before = [_version(path) for path in paths]
+            pb_files = self._posebusters_files(pids)
+            if pb_files:
+                pb.install(con, pb_files)
         if not files:
-            con.register("pairs", PAIRS_VIEW.empty_table())
+            con.from_arrow(PAIRS_VIEW.empty_table()).create("pairs")
             return
         pb_join, pb_status, pb_valid = _pb_join(pb_files)
+        kind = "TABLE" if pb_files else "VIEW"
         # the score as the engine printed it (short_floats: -6.3, not -6.300000190734863)
         con.execute(f"""
-            CREATE VIEW pairs AS
+            CREATE {kind} pairs AS
             SELECT p.* REPLACE ({pb_status} AS pb_status), {pb_valid} AS pb_valid,
                    CASE WHEN l.n_heavy > 0 THEN -CAST(CAST(p.vina AS VARCHAR) AS DOUBLE) / l.n_heavy END
                        AS ligand_efficiency
             FROM read_parquet({_sql_list(files)}, {_READ_PARQUET}) AS p
             LEFT JOIN (SELECT ligand_idx, n_heavy FROM ligands) AS l ON l.ligand_idx = p.ligand_idx{pb_join}""")
+        if pb_files and before != [_version(path) for path in paths]:
+            raise OSError(f"results changed while opening DuckDB for {self.path}, reconnect")
 
     # --- ligands ---------------------------------------------------------------------------------------------------
 
@@ -586,10 +634,12 @@ class Results:
         return None
 
     def _load_ligand_index(self):
+        self._refresh_run()
         if self._ligand_ids is None:
             df = self.ligands(columns=["ligand_idx", "ligand_id"])
             ids = np.empty(len(df), dtype=object)
             ids[df["ligand_idx"].to_numpy()] = df["ligand_id"].to_numpy()
+            self._check_run(self._run_version)
             self._ligand_ids = ids
             self._ligand_index = {lig: i for i, lig in enumerate(ids)}
         return self._ligand_ids
@@ -614,7 +664,8 @@ class Results:
         return i
 
     def ligand_id(self, ligand) -> str:
-        return self._load_ligand_index()[self.ligand_idx(ligand)]
+        index = self.ligand_idx(ligand)
+        return self._ligand_ids[index]
 
     # --- poses and structures --------------------------------------------------------------------------------------
 
@@ -626,7 +677,7 @@ class Results:
         path = os.path.join(self.path, "poses", f"{pid}.poses")
         if pid in self._readers:
             try:
-                current = _pose_signature(os.stat(path))
+                current = _file_signature(os.stat(path))
             except OSError:
                 self._close_reader(pid)
                 raise
@@ -639,8 +690,8 @@ class Results:
         for _ in range(3):
             reader = posefile.Reader(path)
             try:
-                signature = _pose_signature(os.fstat(reader.f.fileno()))
-                if signature == _pose_signature(os.stat(path)):
+                signature = _file_signature(os.fstat(reader.f.fileno()))
+                if signature == _file_signature(os.stat(path)):
                     break
             except BaseException:
                 reader.close()
@@ -658,6 +709,7 @@ class Results:
     def _block(self, protein, ligand, pocket) -> bytes:
         pid, i = self._protein(protein), self.ligand_idx(ligand)
         reader = self._reader(pid)
+        self._check_run(self._run_version)
         k = operator.index(pocket)
         if not 1 <= k <= reader.K or i >= reader.N:
             raise KeyError(f"{pid}: no pocket {k} for ligand_idx {i} (pockets 1..{reader.K}, {reader.N} ligands)")
@@ -678,6 +730,7 @@ class Results:
         """SDF of the ligand's highest-affinity pose in the protein (section A), or None if there is none."""
         pid, i = self._protein(protein), self.ligand_idx(ligand)
         reader = self._reader(pid)
+        self._check_run(self._run_version)
         if i >= reader.N:
             return None
         data = reader.top(i)
