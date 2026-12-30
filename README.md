@@ -49,7 +49,7 @@ PocketVina finds the pockets of each protein with P2Rank and docks every ligand 
 pip install pocketvina
 ```
 
-PocketVina 0.5.0 requires Python 3.12 or later. On Linux x86_64 and Apple silicon Macs
+PocketVina 0.5.1 requires Python 3.12 or later. On Linux x86_64 and Apple silicon Macs
 (macOS 14+), pip installs the native docking engine and Java 21 automatically.
 
 See the [installation guide](https://bioinformatics.mdc-berlin.de/PocketVina/installation.html)

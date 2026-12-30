@@ -730,10 +730,13 @@ class _SlotPool:
     """Worker threads, one per engine slot, that run engine calls (``_run_call``) from a shared queue.
 
     Calls are taken in (protein order, submission) order, so the proteins of a run finish about in turn; the results
-    come back in ``results`` for the main thread, the only one that records them. An engine that fails with an OpenCL
-    out-of-memory error while other slots are in use retires its own slot (its GPU runs one engine less from then on,
-    none if it was the GPU's last) and the call is queued again; so is a call that ran out of memory while another
-    slot of its GPU was retired. A call that ran out of memory in the last slot is a failed call like any other.
+    come back in ``results`` for the main thread, the only one that records them. The queue holds one result per
+    initial slot. A full queue stops each worker at its next handoff, before it takes another call.
+
+    An engine that fails with an OpenCL out-of-memory error while other slots are in use retires its own slot.
+    Its GPU runs one engine less from then on, none if it was the GPU's last. The call is queued again, as is a
+    call that ran out of memory while another slot of its GPU was retired. A call that ran out of memory in the
+    last slot is a failed call like any other.
     An engine that cannot set up its GPU at all (``gpu.is_device_error``: e.g. a GPU busy in an exclusive compute
     mode, or no memory left for an OpenCL context) counts as out of memory: it fails before docking, whatever the
     call, and would otherwise turn every call its slot takes into ``engine_error`` runs of committed proteins.
@@ -745,7 +748,7 @@ class _SlotPool:
 
     def __init__(self, slots: Sequence[_Slot], eng: _Engine):
         self.eng = eng
-        self.results: "queue.Queue[_Done]" = queue.Queue()
+        self.results: "queue.Queue[_Done]" = queue.Queue(maxsize=max(1, len(slots)))
         self._tasks: "queue.PriorityQueue" = queue.PriorityQueue()
         self._seq = itertools.count()
         self._lock = threading.Lock()
@@ -794,6 +797,16 @@ class _SlotPool:
         """The calls of this protein that have not started come back without running."""
         self._dropped.add(protein_id)
 
+    def _publish(self, done: _Done) -> bool:
+        """Wait for the collector without holding the scheduler lock. Cancellation can stop the collector."""
+        while not self._stop.is_set():
+            try:
+                self.results.put(done, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def _work(self, slot: _Slot) -> None:
         env = slot.env(self._marker + slot.name)
         while True:
@@ -802,7 +815,8 @@ class _SlotPool:
                 return
             if call.protein_id in self._dropped:
                 self._settled(key)
-                self.results.put(_Done(call, None))
+                if not self._publish(_Done(call, None)):
+                    return
                 continue
             with self._lock:
                 retired_before = self._retired[slot.device]
@@ -810,15 +824,19 @@ class _SlotPool:
                 out = _run_call(self.eng, call, slot, env)
             except BaseException as e:  # for the main thread to handle
                 self._settled(key)
-                self.results.put(_Done(call, None, e))
+                if not self._publish(_Done(call, None, e)):
+                    return
                 continue
             retry, retire = self._gpu_failed(slot, key, call, out.result, retired_before)
             if retry:
+                del out
                 self._tasks.put((key, call))  # before the calls of later proteins
                 if retire:
                     return
                 continue
-            self.results.put(_Done(call, out))
+            if not self._publish(_Done(call, out)):
+                return
+            del out  # Release the previous output before waiting for or running the next call.
 
     def _gpu_failed(self, slot: _Slot, key: tuple, call: _Call, result: EngineResult,
                     retired_before: int) -> Tuple[bool, bool]:
@@ -864,21 +882,19 @@ class _SlotPool:
         return retry, retire
 
     def close(self, cancel: bool = False) -> None:
-        """Stop the workers once the queued calls are done, or (``cancel``) at once: calls not started are dropped
-        and the running engines killed (Linux; elsewhere the running calls are waited for)."""
+        """Join workers after the caller has collected all expected results.
+
+        Cancellation discards outstanding work and results, including those waiting for queue space.
+        Running engines are killed on Linux. On other platforms we wait for them to exit.
+        """
         with self._lock:  # no slot is started again from now on (see _gpu_failed)
-            if self._closed:
+            # Ctrl-C can interrupt normal shutdown before the stop markers reach all workers.
+            if self._closed and not (cancel and self.alive()):
                 return
             self._closed = True
             if cancel:
                 self._stop.set()
             threads = list(self._threads)
-        if cancel:
-            while True:
-                try:
-                    self._tasks.get_nowait()
-                except queue.Empty:
-                    break
         for _ in threads:
             self._tasks.put(((-math.inf if cancel else math.inf, next(self._seq)), None))
         told = False
@@ -890,6 +906,17 @@ class _SlotPool:
                 if t.is_alive() and not told:
                     logger.info("waiting for the running engine calls to end")
                     told = True
+
+        if cancel:
+            # A worker may still be requeuing a retry or publishing a result when cancellation starts.
+            # The stop markers take priority over pending calls, so drain both queues after joining.
+            self._retired_by.clear()
+            for pending in (self._tasks, self.results):
+                while True:
+                    try:
+                        pending.get_nowait()
+                    except queue.Empty:
+                        break
 
 
 # --- proteins ------------------------------------------------------------------------------------------------------
@@ -1267,6 +1294,7 @@ class _Docking:
                 # (they take a protein's calls only after it is queued), and the next protein is then due
                 return
             self._record(done)
+            del done
             block = False
 
     def _record(self, done: _Done) -> None:
@@ -1276,10 +1304,13 @@ class _Docking:
             return
         job.pending -= 1
         if job.error is None:
-            try:
-                if done.error is not None:
+            if done.error is not None:
+                # Re-raising a handled error would link its traceback back to done and retain partial outputs.
+                if isinstance(done.error, RunAborted) or not isinstance(done.error, Exception):
                     raise done.error
-                if done.output is not None:
+                job.error = f"{type(done.error).__name__}: {done.error}"
+            elif done.output is not None:
+                try:
                     ok, n_out, failure = _record_call(job.writer, self.lig, self.eng, call, done.output)
                     job.n_runs += 1
                     job.n_outputs += n_out
@@ -1288,10 +1319,11 @@ class _Docking:
                         job.last_failure = failure
                         logger.warning("%s pocket %d batch %d: %s", call.protein_id, call.pocket.rank, call.batch_no,
                                        failure)
-            except RunAborted:
-                raise
-            except Exception as e:
-                job.error = f"{type(e).__name__}: {e}"
+                except RunAborted:
+                    raise
+                except Exception as e:
+                    job.error = f"{type(e).__name__}: {e}"
+            if job.error is not None:
                 self.pool.drop(call.protein_id)
         if job.pending == 0:
             self._finish(job)

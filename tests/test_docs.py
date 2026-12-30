@@ -20,7 +20,7 @@ from pathlib import Path
 import click
 import pytest
 
-from pocketvina import cli
+from pocketvina import __version__, cli
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
@@ -98,6 +98,17 @@ def parse(argv):
 
 
 COMMANDS = documented_commands()
+
+
+def test_release_versions_match_package():
+    changelog = (DOCS / "changelog.md").read_text(encoding="utf-8")
+    # A future unreleased section can precede the latest numbered release.
+    releases = re.findall(r"^## ([0-9]+\.[0-9]+\.[0-9]+)$", changelog, re.M)
+    assert releases and releases[0] == __version__
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"PocketVina {__version__} requires Python" in readme
+    installation = (DOCS / "installation.md").read_text(encoding="utf-8")
+    assert f"pocketvina-{__version__}-py3-none-macosx_14_0_arm64.whl" in installation
 
 
 def test_docs_dependencies_match_extra():

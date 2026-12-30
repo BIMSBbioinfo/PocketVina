@@ -17,6 +17,7 @@ import zipfile
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 from rdkit import Chem
 
@@ -168,6 +169,39 @@ def brute_force_residues(receptor_pdbqt: str, ligand_xyz: np.ndarray, radius: fl
 
 
 # --- Mol* (MolViewSpec) --------------------------------------------------------------------------------------------
+
+def test_pose_metadata_reads_only_matching_rows(results_dir, tmp_path, monkeypatch):
+    """Push the ligand filter into Parquet and preserve the first match in physical order."""
+    path = copy_results(results_dir, tmp_path / "run=1")
+    pairs = os.path.join(path, "tables", "pairs", f"{PID}.parquet")
+    ligands = os.path.join(path, "tables", "ligands.parquet")
+    for file, schema in [(pairs, tables.PAIRS), (ligands, tables.LIGANDS)]:
+        rows = pq.read_table(file, partitioning=None).to_pylist()[::-1]
+        tables.write_table(rows, schema, file)
+    reads = []
+    read = pq.read_table
+
+    def track(file, **kwargs):
+        part = read(file, **kwargs)
+        reads.append((part.column_names, len(part)))
+        return part
+
+    with Results(path) as r:
+        i = r.ligand_idx("molecule2")
+        smi = r.ligands().set_index("ligand_idx").loc[i, "smiles_docked"]
+        monkeypatch.setattr(pq, "read_table", track)
+        assert viz._best(r, PID, i, "molecule2") == (2, 1, -6.3)
+        assert viz._smiles_docked(r, i) == smi
+        assert reads == [(["vina", "best_pocket", "best_mode"], 1), (["smiles_docked"], 1)]
+        assert viz._smiles_docked(r, 999) is None
+        rows = read(pairs, partitioning=None).to_pylist()
+        original = next(row for row in rows if row["ligand_idx"] == i)
+        tables.write_table([dict(original, vina=-4.5), *rows], tables.PAIRS, pairs)
+        assert viz._best(r, PID, i, "molecule2") == (2, 1, -4.5)
+        os.unlink(pairs)
+        with pytest.raises(KeyError, match="has no docked pose"):
+            viz._best(r, PID, i, "molecule2")
+
 
 def test_molstar_scene(best_view, res):
     v = best_view
@@ -766,3 +800,29 @@ def test_no_files_in_package_dir():
     pkg = os.path.dirname(viz.__file__)
     assert not [n for n in os.listdir(pkg) if n.endswith((".html", ".mvsj", ".mvsx", ".sdf"))]
 
+
+
+@pytest.mark.parametrize("method", ["show", "show_modes", "to_html"])
+def test_view_rejects_reimport_during_read(results_dir, real_run, tmp_path, monkeypatch, method):
+    """The score, pose and structure of a scene must all belong to the same commit."""
+    path = copy_results(results_dir, tmp_path / "results")
+    legacy = tmp_path / "legacy"
+    shutil.copytree(real_run.root, legacy)
+    source = legacy / real_run.output("molecule2", 2).relative_to(real_run.root)
+    source.write_bytes(source.read_bytes().replace(b"-6.3", b"-8.3", 1))
+    original = viz._best
+
+    def replace_after_score(*args):
+        old = original(*args)
+        monkeypatch.setattr(viz, "_best", original)
+        import_legacy(str(legacy), path, str(real_run.smiles_csv), force=True)
+        assert old == (2, 1, -6.3) and original(*args) == (2, 1, -8.3)
+        return old
+
+    target = tmp_path / "view.html"
+    target.write_text("previous")
+    monkeypatch.setattr(viz, "_best", replace_after_score)
+    kwargs = {"path": target} if method == "to_html" else {}
+    with Results(path) as r, pytest.raises(OSError, match="results changed"):
+        getattr(viz, method)(r, PID, "molecule2", pocket=None, backend="py3dmol", **kwargs)
+    assert target.read_text() == "previous"

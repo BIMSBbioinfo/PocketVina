@@ -197,6 +197,7 @@ def select(results: Results, protein: str, ligand, pocket: PocketArg = None, mod
     """
     pocket, mode = _check_pocket(pocket), _check_mode(mode)
     pid = _check_protein(results, protein)
+    before = results._snapshot([pid])
     i, lid = _check_ligand(results, ligand)
     lig = results.ligands(columns=["ligand_idx", "smiles_input", "smiles_docked", "status", "error"])
     row = lig[lig["ligand_idx"] == i].iloc[0]
@@ -215,26 +216,37 @@ def select(results: Results, protein: str, ligand, pocket: PocketArg = None, mod
                         mode, best_pocket, best_mode, pid, lid)
     smiles_docked = row["smiles_docked"] if isinstance(row["smiles_docked"], str) and row["smiles_docked"] else None
     has_best = any((p.pocket, p.mode) == (best_pocket, best_mode) for p in poses)
-    return Selection(
-        results_dir=results.path, protein=pid, ligand=lid, ligand_idx=i, smiles=row["smiles_input"],
+    selection = Selection(
+        results_dir=results.path, source=_ResultsSource(results.path, before),
+        protein=pid, ligand=lid, ligand_idx=i, smiles=row["smiles_input"],
         smiles_docked=smiles_docked or row["smiles_input"], pocket=pocket, mode=mode, best_pocket=best_pocket,
         best_mode=best_mode, vina=_short(pair["vina"].iloc[0]), docked_pockets=docked, poses=poses,
         top_sdf=results.top_sdf(pid, i) if has_best else None)
+    results._check_snapshot(before)
+    return selection
 
 
 class _ResultsSource:
     """Where a ``Selection`` of a results directory gets its protein and its page (the source hook of ``Selection``;
     ``Atlas.select`` gives another one): the protein is the stored input structure, the page is ``Results.show``'s."""
 
-    def __init__(self, results_dir: str):
+    def __init__(self, results_dir: str, version=None):
         self.results_dir = results_dir
+        self.version = version
+
+    def check_current(self):
+        if self.version is not None:
+            Results._check_snapshot(self.version, "using a saved selection, select again")
 
     def protein_pdb(self, protein: str) -> str:
         """PDB text of the protein the poses were docked into."""
         from .bust import _protein_pdb
 
         with Results(self.results_dir) as res:
-            return _protein_pdb(res, protein)
+            self.check_current()
+            text = _protein_pdb(res, protein)
+            self.check_current()
+            return text
 
     def show(self, selection: "Selection", *, path=None, molstar: str = "inline", theme: str = "auto",
              height: int = 760, max_ligands: Optional[int] = 100):
@@ -512,6 +524,8 @@ class Selection:
         if not ligand:
             return self.export_protein(path)
         target = self._path(path, fmt, protein)
+        if protein and isinstance(self._source, _ResultsSource):
+            self._source.check_current()
         data = self._sdf() if fmt == "sdf" else self._pdbqt()
         os.makedirs(os.path.dirname(target), exist_ok=True)
         tmp = f"{target}.tmp-{os.getpid()}"

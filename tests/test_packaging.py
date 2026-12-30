@@ -26,7 +26,7 @@ PACKAGE_DIR = REPO_ROOT / "pocketvina"
 ENGINE = PACKAGE_DIR / "PocketVina-GPU"
 TRIPWIRES = ("gcc", "g++", "cc", "c++", "make", "cmake", "wget", "curl", "conda", "mamba", "apt-get", "sudo", "git")
 BUILD_TIMEOUT_S = 300
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 KERNELS = sorted(p.name for p in (PACKAGE_DIR / "OpenCL" / "src" / "kernels").glob("*.cl"))
 MAKE_VARS = ("BOOST_ROOT", "BOOST_LIB_PATH", "OPENCL_ROOT", "OPENCL_LIB_PATH", "PREFIX", "DESTDIR", "CXX", "CXXFLAGS",
              "LDFLAGS", "MAKEFLAGS", "MFLAGS")
@@ -165,7 +165,8 @@ def test_wheel_contents(tmp_path):
     assert (info["pocketvina/PocketVina-GPU"].external_attr >> 16) & stat.S_IXUSR  # pip keeps the mode
     assert "Root-Is-Purelib: true" in wheel  # the files sit at the root, only the tag is not "any"
     py = {n for n in names if n.endswith(".py")}
-    assert {"pocketvina/__init__.py", "pocketvina/cli.py", "pocketvina/p2rank.py", "pocketvina/io/results.py"} <= py
+    assert {"pocketvina/__init__.py", "pocketvina/cli.py", "pocketvina/p2rank.py", "pocketvina/io/results.py",
+            "pocketvina/io/pb.py"} <= py
     assert all(n.startswith(("pocketvina/", f"pocketvina-{VERSION}.dist-info/")) for n in names)
     assert {f"pocketvina/OpenCL/src/kernels/{k}" for k in KERNELS} <= names
     assert {"pocketvina/OpenCL/inc/kernel2.h", "pocketvina/OpenCL/inc/commonMacros.h"} <= names

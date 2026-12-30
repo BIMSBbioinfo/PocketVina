@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.5.1
+
+### Changed
+
+- [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") bounded the queue of completed Atlas calls so a slow writer
+  cannot leave an unlimited number of results in memory. Cancellation releases waiting workers
+  ([#44](https://github.com/BIMSBbioinfo/PocketVina/pull/44)).
+- [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") limited ranked queries before loading rows
+  into pandas and restricted the results page to the checks it displays. CSV, SDF and PDBQT exports
+  now process records in batches ([#43](https://github.com/BIMSBbioinfo/PocketVina/pull/43)).
+- The PyPI release workflow downloads the built packages with `actions/download-artifact` 8.0.2
+  ([#50](https://github.com/BIMSBbioinfo/PocketVina/pull/50)).
+
+### Fixed
+
+- Pose reads and 3D views reject results that change during a forced reimport. PoseBusters reports
+  missing required columns and invalid numeric validity flags. The protein load timeout also covers
+  waiting for a new worker to initialize before transferring a large input
+  ([#52](https://github.com/BIMSBbioinfo/PocketVina/pull/52)).
+- `pocketvina.io.write_table()` rejects invalid numeric `pb_valid` values before replacing an
+  existing file. This also applies to pandas, NumPy and Arrow inputs.
+- Atlas releases partial outputs after worker errors, discards pending retries on cancellation
+  and stops workers if Ctrl-C interrupts shutdown
+  ([#44](https://github.com/BIMSBbioinfo/PocketVina/pull/44)).
+- [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") made PoseBusters readers count identical
+  checks once and report conflicting records. He also bounded retries when workers fail to load a
+  protein and protected existing CSV files when an export fails
+  ([#43](https://github.com/BIMSBbioinfo/PocketVina/pull/43)).
+- Rankings skip missing scores. DuckDB reads paths containing `[`, `?` or `*` literally.
+  The results page works with pandas 3 and DuckDB 1.3.2.
+- Open results refresh replaced pose files and ligand indices. Saved selections ask you to select again
+  if their source changes. Checked DuckDB connections keep ligand metadata, scores and checks together.
+- Results reject checks for the wrong ligand, missing required values and fractional indices or masks.
+  If a protein is replaced during an export, the previous CSV stays in place. The `query --csv`
+  command also preserves existing files on write failure, including compressed CSV files.
+
+### Contributors
+
+Thanks to [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") for the ranking, export, PoseBusters
+and Atlas worker queue improvements.
+
 ## 0.5.0
 
 ### Added

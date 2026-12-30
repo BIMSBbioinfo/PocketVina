@@ -11,6 +11,7 @@ from collections.abc import Mapping
 
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 PARQUET_OPTIONS = dict(compression="zstd", compression_level=9)  # same as the Atlas importer
@@ -151,6 +152,10 @@ def to_arrow(rows, schema: pa.Schema) -> pa.Table:
     """``rows`` (list of dicts, ``pandas.DataFrame``, dict of columns or ``pyarrow.Table``) as a table with exactly
     ``schema``. Missing columns are null; unknown columns, nulls in required columns and values that do not fit the
     column type raise ``ValueError``."""
+    return _to_arrow(rows, schema, keep_numeric_flags=False)
+
+
+def _to_arrow(rows, schema, *, keep_numeric_flags):
     if isinstance(rows, pa.Table):
         rows = {name: rows.column(name) for name in rows.column_names}
     if isinstance(rows, pd.DataFrame):
@@ -193,6 +198,19 @@ def to_arrow(rows, schema: pa.Schema) -> pa.Table:
                     arr = pa.array(values, from_pandas=field.nullable).cast(field.type)
                 else:
                     arr = pa.array(values, type=field.type, from_pandas=field.nullable)
+                # NumPy, pandas and Arrow may silently cast any nonzero number to True.
+                # Inspect the original values only after the normal conversion succeeded.
+                if pa.types.is_boolean(field.type) and (isinstance(values, pa.Array) or hasattr(values, "dtype")):
+                    raw = values if isinstance(values, pa.Array) else pa.array(values, from_pandas=field.nullable)
+                    if pa.types.is_dictionary(raw.type):
+                        raw = pc.dictionary_decode(raw)
+                    if pa.types.is_integer(raw.type) or pa.types.is_floating(raw.type):
+                        if keep_numeric_flags:
+                            # PoseBusters checks these with the full pose key before casting.
+                            schema = schema.set(len(arrays), field.with_type(raw.type))
+                            arr = raw
+                        elif pc.any(pc.and_(pc.not_equal(raw, 0), pc.not_equal(raw, 1))).as_py():
+                            raise ValueError("expected 0 or 1 for a boolean flag")
             except (pa.ArrowInvalid, pa.ArrowTypeError, pa.ArrowNotImplementedError, TypeError, ValueError,
                     OverflowError) as e:
                 raise ValueError(f"column {field.name!r}: {e}") from e
