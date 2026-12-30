@@ -4,12 +4,18 @@
 
 ### Changed
 
+- [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") bounded the queue of completed Atlas calls so a slow writer
+  cannot leave an unlimited number of results in memory. Cancellation releases waiting workers
+  ([#44](https://github.com/BIMSBbioinfo/PocketVina/pull/44)).
 - [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") limited ranked queries before loading rows
   into pandas and restricted the results page to the checks it displays. CSV, SDF and PDBQT exports
   now process records in batches ([#43](https://github.com/BIMSBbioinfo/PocketVina/pull/43)).
 
 ### Fixed
 
+- Atlas releases partial outputs after worker errors, discards pending retries on cancellation
+  and stops workers if Ctrl-C interrupts shutdown
+  ([#44](https://github.com/BIMSBbioinfo/PocketVina/pull/44)).
 - [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") made PoseBusters readers count identical
   checks once and report conflicting records. He also bounded retries when workers fail to load a
   protein and protected existing CSV files when an export fails
@@ -24,7 +30,8 @@
 
 ### Contributors
 
-Thanks to [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") for the ranking, export and PoseBusters improvements.
+Thanks to [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") for the ranking, export, PoseBusters
+and Atlas worker queue improvements.
 
 ## 0.5.0
 
