@@ -45,7 +45,7 @@ import pandas as pd
 from rdkit import Chem
 
 from . import convert, pdbqt
-from .io.results import Results, short_floats
+from .io.results import Results, _score_limit, short_floats
 from .main import structure_kind
 
 logger = logging.getLogger(__name__)
@@ -382,9 +382,8 @@ def _text_bytes(text: str) -> bytes:
 
 
 def _smiles_docked(res: Results, i: int) -> Optional[str]:
-    lig = res.ligands(columns=["ligand_idx", "smiles_docked"])
-    row = lig.loc[lig["ligand_idx"] == i, "smiles_docked"]
-    smi = row.iloc[0] if len(row) else None
+    row = res._ligand_row("ligands", None, i, ["smiles_docked"])
+    smi = row["smiles_docked"] if row else None
     return smi if isinstance(smi, str) and smi else None
 
 
@@ -401,12 +400,10 @@ def _convert(model: bytes, smiles: Optional[str], props: dict) -> Tuple[bytes, s
 
 def _best(res: Results, protein: str, i: int, lid: str) -> Tuple[int, int, float]:
     """(pocket, mode, Vina score) of the ligand's best pose in the protein (the pairs table)."""
-    pairs = res.pairs(protein, columns=["ligand_idx", "vina", "best_pocket", "best_mode"])
-    row = pairs[pairs["ligand_idx"] == i]
-    if row.empty or int(row["best_pocket"].iloc[0]) < 1:
+    row = res._ligand_row("pairs", protein, i, ["vina", "best_pocket", "best_mode"])
+    if row is None or row["best_pocket"] < 1:
         raise KeyError(f"{protein}: ligand {lid!r} has no docked pose")
-    return (int(row["best_pocket"].iloc[0]), int(row["best_mode"].iloc[0]),
-            float(short_floats(row["vina"].to_numpy())[0]))
+    return row["best_pocket"], row["best_mode"], float(short_floats([row["vina"]])[0])
 
 
 def _best_pose(res: Results, protein: str, i: int, lid: str) -> _Pose:
@@ -941,24 +938,9 @@ def table(results: ResultsArg, top: Optional[int] = 50, protein=None) -> pd.Data
     n_heavy`` of the docked fragment), and pb_status / pb_valid when PoseBusters results are there. Ligands without
     a pose are left out. ``protein``: one protein id or a list (default: all).
     """
-    if top is not None and (isinstance(top, bool) or operator.index(top) < 0):
-        raise ValueError(f"top must be a non-negative int or None, got {top!r}")
+    limit = _score_limit(top)
     with _results(results) as res:
-        pairs = res.pairs(protein)
-        ligands = res.ligands(columns=["ligand_idx", "smiles_docked", "n_heavy"])
-    df = pairs[(pairs["best_pocket"] >= 1) & pairs["vina"].notna()]
-    df = df.merge(ligands, on="ligand_idx", how="left", suffixes=("", "_ligand"))
-    if "ligand_efficiency" not in df.columns:  # Results.pairs without the PoseBusters-phase columns
-        heavy = pd.to_numeric(df["n_heavy"], errors="coerce").to_numpy(dtype=np.float64)
-        heavy[heavy <= 0] = np.nan
-        with np.errstate(invalid="ignore", divide="ignore"):
-            df["ligand_efficiency"] = -short_floats(df["vina"].to_numpy()) / heavy
-    df = df.sort_values(["vina", "protein_id", "ligand_idx"], kind="stable")
-    cols = ["protein_id", "ligand_id", "smiles_docked", "vina", "best_pocket", "best_mode", "ligand_efficiency"]
-    cols += [c for c in ("pb_status", "pb_valid") if c in df.columns and df[c].notna().any()]
-    if top is not None:
-        df = df.head(operator.index(top))
-    return df[cols].reset_index(drop=True)
+        return res._ranked(protein, limit, rich=True)[0]
 
 
 __all__ = ["show", "show_modes", "to_html", "table", "MolstarView", "near_residues", "pdbqt_to_pdb", "Residue"]
