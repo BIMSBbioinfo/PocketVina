@@ -1233,3 +1233,61 @@ def test_bust_conflict_requires_explicit_overwrite(imported, tmp_path, monkeypat
     with Results(path) as res:
         assert res.posebusters().pb_status.tolist() == ["timeout", "timeout", "no_pose"]
     assert not list(tmp.iterdir())
+
+
+def test_query_reports_a_concurrent_change(imported, tmp_path, monkeypatch):
+    from pocketvina import viz
+
+    path = copy_results(imported, tmp_path / "results")
+    original = viz.table
+
+    def change(res, **kwargs):
+        rank = res._part_files
+
+        def replace(name, *args, **kw):
+            parts = rank(name, *args, **kw)
+            if name == "pairs":
+                manifest = Path(path, "manifest", f"{PID}.json")
+                shutil.copyfile(manifest, tmp_path / "replacement")
+                os.replace(tmp_path / "replacement", manifest)
+            return parts
+
+        monkeypatch.setattr(res, "_part_files", replace)
+        return original(res, **kwargs)
+
+    monkeypatch.setattr(viz, "table", change)
+    result = invoke("query", "best", "--results", path)
+    assert result.exit_code == cli.EXIT_USAGE
+    assert "results changed" in result.output and "retry" in result.output and "Traceback" not in result.output
+
+
+@pytest.mark.parametrize("suffix", [".csv", ".csv.gz"])
+def test_query_csv_preserves_existing_file_on_failure(imported, tmp_path, monkeypatch, suffix):
+    out = tmp_path / ("export" + suffix)
+    out.write_bytes(b"previous")
+    out.chmod(0o600)
+    args = ("query", "best", "--results", imported, "--csv", out)
+    write = pd.DataFrame.to_csv
+
+    def fail(*args, **kwargs):
+        write(*args, **kwargs)
+        raise OSError("injected write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pd.DataFrame, "to_csv", fail)
+        result = invoke(*args)
+        assert result.exit_code == cli.EXIT_USAGE and "injected write failure" in result.output
+    assert out.read_bytes() == b"previous" and list(tmp_path.iterdir()) == [out]
+    ok(invoke(*args))
+    assert len(pd.read_csv(out)) == 2 and out.stat().st_mode & 0o777 == 0o600
+
+
+def test_query_csv_preserves_symlink_and_compression(imported, tmp_path):
+    target = tmp_path / "data"
+    target.write_bytes(b"old")
+    target.chmod(0o600)
+    link = tmp_path / "export.csv.gz"
+    link.symlink_to(target.name)
+    ok(invoke("query", "best", "--results", imported, "--csv", link))
+    assert link.is_symlink() and len(pd.read_csv(link)) == 2
+    assert target.stat().st_mode & 0o777 == 0o600

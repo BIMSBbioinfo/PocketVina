@@ -741,8 +741,8 @@ def test_duckdb_rejects_recommit_during_validation(res_copy, tmp_path, monkeypat
     write_pb_part(res_copy.path, PID, [(0, NAMES[0], 1, 1, "valid", True)])
     install = results_mod.pb.install
 
-    def replace_after_checks(con, files):
-        install(con, files)
+    def replace_after_checks(con, files, **kwargs):
+        install(con, files, **kwargs)
         _commit_poses(res_copy, tmp_path, -8, b"new pose\n$$$$\n")
 
     monkeypatch.setattr(results_mod.pb, "install", replace_after_checks)
@@ -1105,6 +1105,10 @@ def test_best_csv_preserves_check_order_and_quoting(res_copy, tmp_path, monkeypa
     path = Path(res_copy.path, "tables", "pairs", f"{PID}.parquet")
     pairs = pq.read_table(path).to_pylist()
     name = 'ligand, "α"\nline two'
+    ligands = path.parent.parent / "ligands.parquet"
+    rows = pq.read_table(ligands).to_pylist()
+    rows[0]["ligand_id"] = name
+    tables.write_table(rows, tables.LIGANDS, ligands)
     pairs[0]["ligand_id"] = name
     pairs[1]["pb_status"] = "timeout"
     tables.write_table(pairs[::-1], tables.PAIRS, path)
@@ -1245,3 +1249,167 @@ def test_posebusters_misplaced_row_cannot_hide_behind_valid_copy(res_copy):
     with pytest.raises(PoseBustersIntegrityError, match="wrong-owner") as exc:
         res_copy.posebusters(columns=[])
     assert exc.value.key == (PID2, 0, 2, 1) and exc.value.protein == PID
+
+
+def test_wrong_ligand_check_cannot_validate_another_ligand(res_copy, tmp_path):
+    """Old check files can lack a pose checksum. A reused index must still identify the same ligand."""
+    from pocketvina import bust, viz, workspace
+
+    part = write_pb_part(res_copy.path, PID, [(0, NAMES[1], 2, 1, "valid", True)])
+    original = part.read_bytes()
+    target = tmp_path / "best_poses.csv"
+    target.write_bytes(b"previous")
+    for read in (lambda: res_copy.posebusters(columns=["pb_status"]), lambda: res_copy.pairs(columns=["pb_valid"]),
+                 res_copy.duckdb, lambda: viz.table(res_copy), lambda: workspace.workspace_data(res_copy),
+                 lambda: res_copy.export(tmp_path, fmt="csv"), lambda: bust.bust_results(res_copy.path)):
+        with pytest.raises(PoseBustersIntegrityError, match="wrong-ligand") as exc:
+            read()
+        assert exc.value.key == (PID, 0, 2, 1)
+    assert part.read_bytes() == original and target.read_bytes() == b"previous"
+    assert len(res_copy.best_scores()) == 2
+
+
+@pytest.mark.parametrize("reader", ["pairs", "viz", "csv", "workspace"])
+def test_checked_reads_reject_recommit(res_copy, tmp_path, monkeypatch, reader):
+    from pocketvina import viz, workspace
+
+    def replace(score, valid):
+        _commit_poses(res_copy, tmp_path, score, b"pose\n$$$$\n")
+        write_pb_part(res_copy.path, PID, [(0, NAMES[0], 1, 1, "valid" if valid else "invalid", valid)])
+
+    replace(-7, True)
+    target = tmp_path / "best_poses.csv"
+    target.write_bytes(b"previous")
+    if reader == "pairs":
+        owner, method = res_copy, "table"
+    elif reader == "workspace":
+        owner, method = workspace, "_listed"
+    else:
+        owner, method = results_mod.pb, "install"
+    original = getattr(owner, method)
+
+    def recommit(*args, **kwargs):
+        result = original(*args, **kwargs)
+        monkeypatch.setattr(owner, method, original)
+        replace(-8, False)
+        return result
+
+    monkeypatch.setattr(owner, method, recommit)
+    read = {"pairs": res_copy.pairs, "viz": lambda: viz.table(res_copy),
+            "csv": lambda: res_copy.export(tmp_path, fmt="csv"),
+            "workspace": lambda: workspace.workspace_data(res_copy)}[reader]
+    with pytest.raises(OSError, match="results changed"):
+        read()
+    assert target.read_bytes() == b"previous"
+    assert viz.table(res_copy).pb_valid.tolist() == [False]
+
+
+def test_checked_duckdb_keeps_ligands_with_pairs(res_copy):
+    write_pb_part(res_copy.path, PID, [(0, NAMES[0], 2, 1, "valid", True)])
+    path = Path(res_copy.path, "tables", "ligands.parquet")
+    query = "SELECT p.ligand_id, l.ligand_id FROM pairs p JOIN ligands l USING (ligand_idx) WHERE pb_valid"
+    with res_copy.duckdb() as con:
+        rows = pq.read_table(path).to_pylist()
+        rows[0]["ligand_id"], rows[1]["ligand_id"] = NAMES[1], NAMES[0]
+        tables.write_table(rows, tables.LIGANDS, path)
+        for db in (con, con.cursor(), con.duplicate()):
+            assert db.execute(query).fetchall() == [(NAMES[0], NAMES[0])]
+
+
+def test_old_selection_cannot_reopen_replaced_protein(res_copy, tmp_path):
+    selection = res_copy.select(PID, NAMES[0])
+    _commit_poses(res_copy, tmp_path, -8, b"pose\n$$$$\n")
+    for read in (lambda: selection.show(path=tmp_path / "page.html"), lambda: selection.export_protein(tmp_path),
+                 lambda: selection.export(tmp_path / "pair.sdf", protein=True)):
+        with pytest.raises(OSError, match="select again"):
+            read()
+    assert not (tmp_path / "page.html").exists() and not (tmp_path / "pair.sdf").exists()
+    assert Path(selection.export(tmp_path / "poses.pdbqt", fmt="pdbqt")).is_file()
+
+
+def test_combined_csv_rejects_replaced_ligands(res_copy, tmp_path, monkeypatch):
+    path = Path(res_copy.path, "tables", "ligands.parquet")
+    target = tmp_path / "combined.csv"
+    target.write_bytes(b"previous")
+    original = results_mod._mode_batches
+
+    def change_ligands(part):
+        rows = pq.read_table(path).to_pylist()
+        rows[0]["ligand_id"], rows[1]["ligand_id"] = NAMES[1], NAMES[0]
+        tables.write_table(rows, tables.LIGANDS, path)
+        yield from original(part)
+
+    monkeypatch.setattr(results_mod, "_mode_batches", change_ligands)
+    with pytest.raises(OSError, match="results changed"):
+        res_copy.to_combined_csv(target)
+    assert target.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("what,fmt", [("best", "sdf"), ("best", "pdbqt"), ("all", "sdf"), ("all", "pdbqt")])
+def test_pose_export_rejects_recommit_before_table_open(res_copy, tmp_path, monkeypatch, what, fmt):
+    original = res_copy._reader
+
+    def replace_before_open(pid):
+        _commit_poses(res_copy, tmp_path, -8, b"pose\n$$$$\n")
+        return original(pid)
+
+    monkeypatch.setattr(res_copy, "_reader", replace_before_open)
+    out = tmp_path / "out"
+    with pytest.raises(OSError, match="results changed"):
+        res_copy.export(out, what, fmt)
+    assert not list(out.rglob(f"*.{fmt}"))
+
+
+def test_workspace_requires_selection_from_current_run(res_copy, res, tmp_path):
+    from pocketvina import workspace
+
+    selection = res_copy.select(PID, NAMES[0])
+    with pytest.raises(ValueError, match="different results"):
+        workspace.workspace_data(res, selection=selection)
+    ligands = Path(res_copy.path, "tables", "ligands.parquet")
+    rows = pq.read_table(ligands).to_pylist()
+    rows[0]["ligand_id"], rows[1]["ligand_id"] = NAMES[1], NAMES[0]
+    tables.write_table(rows, tables.LIGANDS, ligands)
+    with pytest.raises(OSError, match="select again"):
+        workspace.workspace_data(res_copy, selection=selection)
+    with pytest.raises(OSError, match="select again"):
+        workspace.show(res_copy, selection=selection, path=tmp_path / "page.html")
+    assert not (tmp_path / "page.html").exists()
+
+
+def test_csv_export_preserves_symlink(res_copy, tmp_path):
+    target = tmp_path / "original.csv"
+    target.write_bytes(b"old")
+    link = tmp_path / "best_poses.csv"
+    link.symlink_to(target.name)
+    assert res_copy.export(tmp_path, fmt="csv") == [str(link)]
+    assert link.is_symlink() and len(pd.read_csv(target)) == 3
+
+
+def test_csv_target_does_not_replace_pipes(tmp_path):
+    pipe = tmp_path / "output.csv"
+    os.mkfifo(pipe)
+    assert results_mod._csv_target(pipe) == (pipe, None)
+
+
+@pytest.mark.parametrize("threads", [1, 8])
+def test_duckdb_bounds_snapshot_threads_only(res_copy, monkeypatch, threads):
+    """Limit parallel buffers while building the snapshot. Leave the user's query settings intact."""
+    import duckdb
+
+    write_pb_part(res_copy.path, PID, [(0, NAMES[0], 2, 1, "valid", True)])
+    connect, install = duckdb.connect, results_mod.pb.install
+    setting = "SELECT current_setting('threads')"
+    during = []
+
+    def observe(con, *args, **kwargs):
+        during.append(con.execute(setting).fetchall()[0][0])
+        return install(con, *args, **kwargs)
+
+    monkeypatch.setattr(duckdb, "connect", lambda: connect(config={"threads": threads}))
+    monkeypatch.setattr(results_mod.pb, "install", observe)
+    with res_copy.duckdb() as con:
+        assert during == [min(threads, 4)]
+        assert con.execute(setting).fetchall() == [(threads,)]
+        with con.cursor() as child:
+            assert child.execute(setting).fetchall() == [(threads,)]

@@ -4,9 +4,27 @@
 
 ### Changed
 
-- CSV, SDF and PDBQT exports now process records in batches. CSV files are replaced only after a successful export.
-  Ranked queries limit rows before loading them into pandas, and open results pick up replaced pose files.
-- PoseBusters readers ignore identical duplicate checks and report conflicting records. Rankings exclude missing scores.
+- [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") limited ranked queries before loading rows
+  into pandas and restricted the results page to the checks it displays. CSV, SDF and PDBQT exports
+  now process records in batches ([#43](https://github.com/BIMSBbioinfo/PocketVina/pull/43)).
+
+### Fixed
+
+- [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") made PoseBusters readers count identical
+  checks once and report conflicting records. He also bounded retries when workers fail to load a
+  protein and protected existing CSV files when an export fails
+  ([#43](https://github.com/BIMSBbioinfo/PocketVina/pull/43)).
+- Rankings skip missing scores. DuckDB reads paths containing `[`, `?` or `*` literally.
+  The results page works with pandas 3 and DuckDB 1.3.2.
+- Open results refresh replaced pose files and ligand indices. Saved selections ask you to select again
+  if their source changes. Checked DuckDB connections keep ligand metadata, scores and checks together.
+- Results reject checks for the wrong ligand, missing required values and fractional indices or masks.
+  If a protein is replaced during an export, the previous CSV stays in place. The `query --csv`
+  command also preserves existing files on write failure, including compressed CSV files.
+
+### Contributors
+
+Thanks to [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") for the ranking, export and PoseBusters improvements.
 
 ## 0.5.0
 

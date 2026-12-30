@@ -328,7 +328,8 @@ def _posebusters(res: Results, rows: pd.DataFrame) -> dict:
 
     con = duckdb.connect()
     try:
-        pb.install(con, files, [*pb.PAIR_COLUMNS, "pb_mask", "pb_na_mask", "failed_checks"])
+        pb.install(con, files, [*pb.PAIR_COLUMNS, "pb_mask", "pb_na_mask", "failed_checks"],
+                   ligands=res._dir.ligands_file)
         con.register("pv_pb_keys", pa.Table.from_pandas(keys, preserve_index=False))
         checked = con.execute("""
             SELECT pb.protein_id, pb.ligand_idx, pb.pocket, pb.mode, pb.pb_status, pb.pb_valid,
@@ -364,6 +365,14 @@ def workspace_data(res: Results, proteins: Optional[Sequence[str]] = None, *, ma
     pids = list(proteins) if proteins is not None else res.proteins()
     if not pids:
         raise ValueError(f"no docked protein in {res.path} yet")
+    # Across-protein ranks depend on the other committed proteins as well.
+    before = res._snapshot(res.proteins(), checks=True)
+    if selection is not None:
+        if not selection.results_dir or not os.path.samefile(selection.results_dir, res.path):
+            raise ValueError("selection belongs to different results, select again")
+        if selection.protein not in pids:
+            raise ValueError("selection protein is not listed on this page")
+        selection._source.check_current()
     rows, n_of, docked_of, with_pose, lig = _listed(res, pids, max_ligands, selection)
     checks = _posebusters(res, rows)
     rows["ligand_efficiency"] = res._ligand_efficiency(rows)
@@ -393,6 +402,7 @@ def workspace_data(res: Results, proteins: Optional[Sequence[str]] = None, *, ma
         points = res.sas(pid)
         if points is not None:
             out[-1]["sas"] = _page_sas(points)
+    res._check_snapshot(before)
     ligands = {}
     for i in sorted(used):
         # smiles_input: as the user gave it; smiles_docked: the fragment docked (e.g. without a salt's counter-ion)

@@ -1149,3 +1149,21 @@ def test_resume_preserves_exact_repeats_and_replaces_stale_conflicts(imported, t
                         [dict(status="timeout") for _ in payloads])
     assert bust.bust_results(path) == [PID]
     assert len(pq.read_table(part)) == 3
+
+
+def test_recommit_during_checks_preserves_destination(imported, tmp_path, monkeypatch):
+    from test_io_results import _commit_poses, write_pb_part
+
+    path = copy_results(imported, tmp_path)
+    part = write_pb_part(path, PID, [(0, "molecule2", 2, 1, "valid", True)])
+    original = part.read_bytes()
+
+    def replace(self, protein, payloads, **kwargs):
+        with Results(path) as r:
+            _commit_poses(r, tmp_path, -8, b"pose\n$$$$\n")
+        return [dict(status="timeout") for _ in payloads]
+
+    monkeypatch.setattr(bust._Pool, "check", replace)
+    with pytest.raises(OSError, match="results changed"):
+        bust.bust_results(path, overwrite=True)
+    assert part.read_bytes() == original

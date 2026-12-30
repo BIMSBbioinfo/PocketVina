@@ -74,3 +74,17 @@ def test_runtime_equality_uses_declared_type_and_distinguishes_null(tmp_path):
             result = pb.normalize(table, SCHEMA, "p", path)
             assert result.schema.equals(SCHEMA, check_metadata=True)
             assert len(result) == len(pb.read([path])) == 1
+
+
+@pytest.mark.parametrize("column,value", [
+    ("pb_status", None), ("ligand_idx", 1.5), ("pb_mask", 1.1), ("ligand_idx", "1.5"),
+    ("pb_mask", "1.1"), ("mode", 256.0),
+])
+def test_bad_value_cannot_hide_behind_projection_or_rounding(tmp_path, column, value):
+    path = tmp_path / "p.parquet"
+    data = tables.to_arrow([ROW], SCHEMA)
+    dtype = pa.string() if value is None or isinstance(value, str) else pa.float64()
+    replacement = pa.array([value], type=dtype)
+    pq.write_table(data.set_column(SCHEMA.get_field_index(column), column, replacement), path)
+    with pytest.raises(pb.PoseBustersIntegrityError, match="invalid-record"):
+        pb.read([path], ["ligand_id"])

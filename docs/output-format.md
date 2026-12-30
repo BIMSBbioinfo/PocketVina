@@ -106,15 +106,27 @@ res.sas("1fbl")
 
 `Results` reads only the proteins that are done.
 
+A saved selection keeps its poses in memory. If the run or selected protein has been replaced,
+call `select()` again before showing it, checking it or exporting its protein. Exporting just the
+saved poses still works. If a reader reports that results changed during a read or export, retry
+after the writer finishes. A failed CSV export preserves the previous regular file. A symlink
+continues to point to its target. Pipes and devices receive the stream directly. A multi-file
+SDF or PDBQT export can leave files already written.
+
 ### DuckDB
 
-`Results.duckdb()` gives you a DuckDB connection with one view per table:
+`Results.duckdb()` opens a DuckDB connection to the committed results.
 
 ```python
 con = res.duckdb()
 ```
 
-Run SQL over these views. `.df()` gives the rows as a pandas DataFrame, here the 10 protein x ligand pairs with the
+When current PoseBusters checks exist, the connection and its cursors share a snapshot of
+`pairs`, `ligands` and `posebusters`. This uses extra memory, including the stored ligand structures.
+Other tables are read from their original file lists on demand. Reconnect after adding or replacing
+proteins or updating checks, especially before joining a snapshot with other tables.
+
+`.df()` gives the rows as a pandas DataFrame, here the 10 protein x ligand pairs with the
 lowest Vina score:
 
 ```python
@@ -265,8 +277,10 @@ results they also add `pb_valid`.
 ### posebusters
 
 Each current protein file contains one logical record per `(protein_id, ligand_idx, pocket, mode)`.
-The `protein_id` must match the file name without the `.parquet` suffix. The `-1` values for an
-absent pose remain valid. Identical records in older files count once, in first occurrence order.
+The `protein_id` must match the file name without the `.parquet` suffix. Each `ligand_idx` must identify the
+stored `ligand_id` in the run's ligand table. Required fields cannot be null. Fractional indices and
+masks are rejected before rounding. The `-1` values for an absent pose remain valid.
+Identical records in older files count once, in first occurrence order.
 Equality covers every column in the schema below, including masks, runtime and diagnostics, after
 conversion to the declared types. Two nulls compare equal, as do two stored NaNs. A null and a NaN
 are different. Numeric comparisons use no tolerance.

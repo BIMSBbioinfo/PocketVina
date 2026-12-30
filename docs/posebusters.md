@@ -141,8 +141,8 @@ The columns `pb_mask` and `pb_na_mask` store each check as one bit: passed, or n
 (conflicting-checks)=
 ### Resolving conflicting checks
 
-Each pose has one current check result. If two rows for the same pose disagree, or a row belongs
-to another protein, PocketVina raises `PoseBustersIntegrityError` (a `ValueError`) with the protein,
+Each pose has one current check result. If rows disagree, identify another protein or ligand,
+lack a required value or contain a fractional index or mask, PocketVina raises `PoseBustersIntegrityError` (a `ValueError`) with the protein,
 file and pose key. Identical rows count once. See the [stored fields](output-format.md#posebusters).
 
 A read checks every row and column of the selected current files, even for a limited ranking or
@@ -160,7 +160,7 @@ pocketvina bust --results results --protein 1fbl --config dock --select best --o
 
 PocketVina validates new records before replacing the file. A failed validation leaves the old
 file intact. In Python, use `overwrite=True`. A DuckDB connection keeps the checks it validated
-when it opened. Reconnect to see later changes.
+when it opened together with the corresponding pairs and ligand metadata. Reconnect to see later changes.
 
 ### Querying saved checks
 

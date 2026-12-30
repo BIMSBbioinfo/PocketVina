@@ -12,6 +12,7 @@ import logging
 import operator
 import os
 import re
+import stat
 import zlib
 from collections import OrderedDict
 from typing import Dict, Iterable, List, Optional, Tuple, Union
@@ -106,16 +107,30 @@ def _efficiency(vina, heavy: np.ndarray) -> np.ndarray:
     return np.divide(-short_floats(vina), heavy, out=np.full(len(heavy), np.nan), where=heavy > 0)
 
 
+def _csv_target(path):
+    """Replace the target of an output symlink, retaining private permissions. Never replace a pipe or device."""
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        mode = 0o666
+    else:
+        if not stat.S_ISREG(info.st_mode):
+            return path, None  # stream directly
+        mode = info.st_mode & 0o777
+    return os.path.realpath(path) if os.path.islink(path) else path, mode
+
+
 @contextlib.contextmanager
 def _csv_output(path, columns):
     """Publish a complete CSV only after all batches have been written and the file has closed."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    path, mode = _csv_target(path)
+    if mode is None:
+        with open(path, "w", newline="", encoding="utf-8") as stream:
+            csv.writer(stream, lineterminator="\n").writerow(columns)
+            yield stream
+        return
     tmp = _tmp_name(path)
-    # Do not make an existing private export more widely readable on replacement.
-    try:
-        mode = os.stat(path).st_mode & 0o777
-    except FileNotFoundError:
-        mode = 0o666
     stream = open(tmp, "x", newline="", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, mode))
     try:
         with stream:
@@ -127,13 +142,13 @@ def _csv_output(path, columns):
         raise
 
 
-def _ordered_batches(query: str, pb_files=None):
+def _ordered_batches(query: str, pb_files=None, ligands=None):
     """Stream Arrow batches from a sort or join, limiting the number of concurrent scan buffers."""
     import duckdb
 
     with duckdb.connect(config={"threads": 1}) as con:
         if pb_files:
-            pb.install(con, pb_files, pb.PAIR_COLUMNS)
+            pb.install(con, pb_files, pb.PAIR_COLUMNS, ligands=ligands)
         relation = con.sql(query)
         # DuckDB 1.3.2 exposes fetch_record_batch on connections only.
         read = getattr(relation, "to_arrow_reader", None) or relation.fetch_arrow_reader
@@ -171,7 +186,7 @@ def _export_ligands(path: str, *, smiles=False) -> pa.Table:
     return ligands.drop(["ligand_idx"])
 
 
-def _pair_batches(files, pb_files):
+def _pair_batches(files, pb_files, ligands):
     """Scan pairs in stored order, overlaying current checks only when present."""
     if not pb_files:
         for path in files:
@@ -187,7 +202,7 @@ def _pair_batches(files, pb_files):
         SELECT {fields}, {status} AS pb_status
         FROM read_parquet({_sql_list(files)}, {_READ_PARQUET}, file_row_number = true) AS p
         {pb_join} ORDER BY p.file_row_number"""
-    yield from _ordered_batches(query, pb_files)
+    yield from _ordered_batches(query, pb_files, ligands)
 
 
 def _write_best_batch(batch: pa.RecordBatch, writer) -> None:
@@ -237,6 +252,22 @@ class Results:
     def _check_run(self, version):
         if self._run_files() != version:
             raise OSError(f"run changed while reading {self.path}, reopen the results")
+
+    def _snapshot(self, pids, *, checks=False):
+        """Track the inputs of a multi-file read. A commit removes its manifest before replacing any parts."""
+        paths = [self._dir.manifest_file, self._dir.ligands_file]
+        for pid in dict.fromkeys(pids):
+            paths.append(self._dir.protein_manifest_file(pid))
+            if checks:
+                paths.extend(os.path.join(self.path, "tables", name, f"{pid}.parquet")
+                             for name in ("pairs", "posebusters"))
+        return {path: _version(path) for path in paths}
+
+    @staticmethod
+    def _check_snapshot(before, action="reading results, retry the operation"):
+        for path, version in before.items():
+            if _version(path) != version:
+                raise OSError(f"results changed while {action} ({path})")
 
     def _refresh_run(self):
         """A forced import can change what an integer ligand index means, even after close()."""
@@ -346,9 +377,9 @@ class Results:
         docked fragment; NaN without a pose). ``pb_status`` / ``pb_valid`` are those of the PoseBusters row of the
         highest-affinity pose (same pocket and mode), if any. ``columns`` may name these derived columns too."""
         cols = list(columns) if columns is not None else None
-        version = self._run_files() if cols is None or "ligand_efficiency" in cols else None
-        if protein is not None and not isinstance(protein, str):
-            protein = list(protein)  # read twice (pairs parts, then posebusters parts): a generator would be used up
+        checks = cols is None or bool({"pb_status", "pb_valid"} & set(cols))
+        protein = self._protein_ids(protein)
+        before = self._snapshot(protein, checks=checks)
         if cols is None:
             df = self.table("pairs", protein)
         else:
@@ -358,11 +389,11 @@ class Results:
             if {"pb_status", "pb_valid"} & set(cols):
                 read += [*PB_JOIN, "pb_status"]
             df = self.table("pairs", protein, list(dict.fromkeys(read)))
-        if cols is None or {"pb_status", "pb_valid"} & set(cols):
+        if checks:
             df = self._with_posebusters(df, protein, need_valid=cols is not None and "pb_valid" in cols)
-        if version is not None:
+        if cols is None or "ligand_efficiency" in cols:
             df["ligand_efficiency"] = self._ligand_efficiency(df)
-            self._check_run(version)
+        self._check_snapshot(before)
         return df if cols is None else df[cols]
 
     def best_scores(self, protein: ProteinArg = None, top: Optional[int] = None) -> pd.DataFrame:
@@ -389,10 +420,7 @@ class Results:
         """
         from ..selection import select
 
-        version = self._run_files()
-        selection = select(self, protein, ligand, pocket=pocket, mode=mode)
-        self._check_run(version)
-        return selection
+        return select(self, protein, ligand, pocket=pocket, mode=mode)
 
     def show(self, protein=None, *, path=None, molstar: str = "inline", theme: str = "auto", height: int = 760,
              max_ligands: Optional[int] = 100):
@@ -424,8 +452,8 @@ class Results:
         """Return the ranked DataFrame and an optional total. Only viz.table needs SMILES and checks."""
         import duckdb
 
-        if protein is not None and not isinstance(protein, str):
-            protein = list(protein)  # pairs and PoseBusters may both need a one-shot iterator
+        protein = self._protein_ids(protein)
+        before = self._snapshot(protein, checks=rich)
         files = self._part_files("pairs", protein)
         ligands = self._part_files("ligands")
         pb_files = self._posebusters_files(protein) if rich else []
@@ -448,7 +476,7 @@ class Results:
             if rich:
                 columns.insert(2, "smiles_docked")
                 if pb_files:
-                    pb.install(con, pb_files, pb.PAIR_COLUMNS)
+                    pb.install(con, pb_files, pb.PAIR_COLUMNS, ligands=self._dir.ligands_file)
                 pb_join, status, valid = _pb_join(pb_files)
                 extra = f", l.smiles_docked, {status} AS pb_status, {valid} AS pb_valid"
             df = con.execute(f"""
@@ -470,6 +498,7 @@ class Results:
         finally:
             con.close()
 
+        self._check_snapshot(before)
         df = tables._normalize_strings(df)
         heavy = df["n_heavy"].to_numpy(dtype=float, na_value=np.nan)
         df["ligand_efficiency"] = _efficiency(df["vina"], heavy)
@@ -503,7 +532,7 @@ class Results:
             if need_valid:
                 df["pb_valid"] = pd.array([pd.NA] * len(df), dtype="boolean")
             return df
-        checks = pb.read(files, pb.PAIR_COLUMNS)
+        checks = pb.read(files, pb.PAIR_COLUMNS, ligands=self._dir.ligands_file)
         checks = checks.rename(columns={"pocket": "best_pocket", "mode": "best_mode", "pb_status": "_pb_status"})
         merged = df.merge(checks, how="left", on=list(PB_JOIN), sort=False, validate="many_to_one")
         merged.index = df.index
@@ -544,10 +573,14 @@ class Results:
         list or all committed proteins; empty if there are none. Results of a protein docked again since it was
         checked are left out. Bit ``b`` of ``pb_mask`` / ``pb_na_mask`` is check ``posebusters_checks(protein)[b]``."""
         columns = list(columns) if columns is not None else None
-        files = self._posebusters_files(protein)
+        pids = self._protein_ids(protein)
+        before = self._snapshot(pids, checks=True)
+        files = self._posebusters_files(pids)
         if not files:
             return tables._empty_frame(tables.POSEBUSTERS, columns)
-        return pb.read(files, columns)
+        df = pb.read(files, columns, ligands=self._dir.ligands_file)
+        self._check_snapshot(before)
+        return df
 
     def posebusters_checks(self, protein: str) -> List[str]:
         """Names of the PoseBusters checks in the mask bits of a protein's results (``bust.check_names``)."""
@@ -563,7 +596,7 @@ class Results:
 
     def duckdb(self):
         """In-memory DuckDB connection to the Parquet files of the committed proteins. With PoseBusters
-        checks, ``pairs`` and ``posebusters`` are snapshots shared by the connection and its cursors. The
+        checks, ``pairs``, ``ligands`` and ``posebusters`` are snapshots shared by the connection and its cursors. The
         other views read their original file lists on demand. Reconnect after replacing files or adding proteins.
 
         The ``pairs`` result has the columns of ``pairs()``: the ``pairs`` table with ``pb_status`` / ``pb_valid`` of
@@ -576,6 +609,16 @@ class Results:
         pids = self.proteins()
         con = duckdb.connect()
         try:
+            before = self._snapshot(pids, checks=True)
+            pb_files = self._posebusters_files(pids)
+            if pb_files:
+                # Each scan worker can buffer a full row group of ligand structures. Bound the
+                # build on many-core hosts, then restore the connection's query parallelism.
+                threads = con.execute("SELECT current_setting('threads')").fetchall()[0][0]
+                if threads > 4:
+                    con.execute("SET threads = 4")
+                # Release validation scratch space before loading the wide ligand table.
+                pb.install(con, pb_files, ligands=self._dir.ligands_file)
             for name in TABLES:
                 if name == "pairs":
                     continue  # below: it joins the ligands and the PoseBusters results
@@ -585,28 +628,20 @@ class Results:
                     continue
                 # an explicit file list, not a glob: a view is re-read at every query, and a glob would then also match
                 # the parts of a protein that another process is committing (no manifest yet)
-                con.execute(f"CREATE VIEW {name} AS SELECT * FROM read_parquet({_sql_list(files)}, {_READ_PARQUET})")
-            self._install_pairs(con, pids)
+                kind = "TABLE" if pb_files and name == "ligands" else "VIEW"
+                con.execute(f"CREATE {kind} {name} AS SELECT * FROM read_parquet({_sql_list(files)}, {_READ_PARQUET})")
+            self._install_pairs(con, pids, pb_files)
+            if pb_files and threads > 4:
+                con.execute(f"SET threads = {threads}")
+            self._check_snapshot(before, "opening DuckDB, reconnect")
         except BaseException:
             con.close()
             raise
         return con
 
-    def _install_pairs(self, con, pids):
+    def _install_pairs(self, con, pids, pb_files):
         """Keep unchecked queries lazy. Freeze scores and checks together when checks exist."""
         files = self._part_files("pairs", pids)
-        folder = os.path.join(self.path, "tables", "posebusters")
-        pb_files = []
-        if os.path.isdir(folder):
-            # The writer replaces the protein manifest last. Check the inputs on both sides
-            # of validation and materialization so a concurrent commit cannot mix revisions.
-            paths = [self._dir.manifest_file, self._dir.ligands_file, *files]
-            paths.extend(self._dir.protein_manifest_file(pid) for pid in pids)
-            paths.extend(os.path.join(folder, f"{pid}.parquet") for pid in pids)
-            before = [_version(path) for path in paths]
-            pb_files = self._posebusters_files(pids)
-            if pb_files:
-                pb.install(con, pb_files)
         if not files:
             con.from_arrow(PAIRS_VIEW.empty_table()).create("pairs")
             return
@@ -620,8 +655,6 @@ class Results:
                        AS ligand_efficiency
             FROM read_parquet({_sql_list(files)}, {_READ_PARQUET}) AS p
             LEFT JOIN (SELECT ligand_idx, n_heavy FROM ligands) AS l ON l.ligand_idx = p.ligand_idx{pb_join}""")
-        if pb_files and before != [_version(path) for path in paths]:
-            raise OSError(f"results changed while opening DuckDB for {self.path}, reconnect")
 
     # --- ligands ---------------------------------------------------------------------------------------------------
 
@@ -787,6 +820,7 @@ class Results:
         ligand_idx, mode order; scores are written as the engine printed them."""
         pids = self._protein_ids(protein)
         path = os.path.abspath(os.path.expanduser(os.fspath(path)))
+        before = self._snapshot(pids)
         with _csv_output(path, COMBINED_COLUMNS) as f:
             ids = None
             for pid in pids:
@@ -808,17 +842,20 @@ class Results:
                         "pocket rank": pocket,
                     })
                     df.to_csv(f, header=False, index=False, lineterminator="\n")
+            self._check_snapshot(before)
         return path
 
     def _best_csv(self, path, pids) -> str:
+        before = self._snapshot(pids, checks=True)
         with _csv_output(path, BEST_COLUMNS) as f:
             writer = csv.writer(f, lineterminator="\n")
             for pid in pids:
                 files = self._part_files("pairs", pid)
                 if not files:
                     continue
-                for batch in _pair_batches(files, self._posebusters_files(pid)):
+                for batch in _pair_batches(files, self._posebusters_files(pid), self._dir.ligands_file):
                     _write_best_batch(batch, writer)
+            self._check_snapshot(before)
         return path
 
     @staticmethod
@@ -867,17 +904,20 @@ class Results:
         os.makedirs(out, exist_ok=True)
         if not pids:
             return []
+        version = self._run_files()
         ligands = _export_ligands(self._dir.ligands_file, smiles=what == "all" and fmt == "sdf")
         stems = self._file_stems(ligands["ligand_id"].to_numpy())
         written: List[str] = []
         failed: Dict[str, int] = {}
         for pid in pids:
+            before = self._snapshot([pid])
+            self._check_run(version)
             if what == "best":
-                self._export_best(out, pid, fmt, stems, written)
+                self._export_best(out, pid, fmt, stems, written, before)
             elif fmt == "pdbqt":
-                self._export_blocks(out, pid, stems, written)
+                self._export_blocks(out, pid, stems, written, before)
             else:
-                self._export_all_sdf(out, pid, stems, written, failed, ligands)
+                self._export_all_sdf(out, pid, stems, written, failed, ligands, before)
         if failed:
             logger.warning("export: %d pose(s) not converted to SDF (%s)", sum(failed.values()),
                            ", ".join(f"{k}: {v}" for k, v in sorted(failed.items())))
@@ -891,17 +931,20 @@ class Results:
             f.write(data)
         written.append(path)
 
-    def _pose_rows(self, name, pid, columns):
+    def _pose_rows(self, name, pid, columns, before):
         """Yield projected rows in file order, including across Parquet row groups."""
         for path in self._part_files(name, pid):
             with pq.ParquetFile(path) as part:
+                # Both the pose reader and this Parquet file are now open. A later atomic
+                # replacement cannot redirect either descriptor to a different commit.
+                self._check_snapshot(before)
                 for batch in part.iter_batches(batch_size=_POSE_BATCH_SIZE, columns=columns):
                     yield from zip(*(batch[c].to_pylist() for c in columns), strict=True)
 
-    def _export_best(self, out, pid, fmt, stems, written):
+    def _export_best(self, out, pid, fmt, stems, written, before):
         columns = ["ligand_idx", "best_pocket", "top_length" if fmt == "sdf" else "best_mode"]
         reader = self._reader(pid)
-        for i, k, value in self._pose_rows("pairs", pid, columns):
+        for i, k, value in self._pose_rows("pairs", pid, columns, before):
             if k < 1 or (fmt == "sdf" and not value):
                 continue
             path = os.path.join(out, pid, f"{pid}-pocket{k}-{stems[i]}_best.{fmt}")
@@ -910,20 +953,20 @@ class Results:
             else:
                 self._write(path, pdbqt.model(reader.modes(i, k), value), written)
 
-    def _export_blocks(self, out, pid, stems, written):
+    def _export_blocks(self, out, pid, stems, written, before):
         reader = self._reader(pid)
-        for i, k, length in self._pose_rows("pocket_runs", pid, ["ligand_idx", "pocket", "length"]):
+        for i, k, length in self._pose_rows("pocket_runs", pid, ["ligand_idx", "pocket", "length"], before):
             if length:
                 self._write(os.path.join(out, pid, f"{pid}-pocket{k}-{stems[i]}_out.pdbqt"),
                             reader.modes(i, k), written)
 
-    def _export_all_sdf(self, out, pid, stems, written, failed, ligands):
+    def _export_all_sdf(self, out, pid, stems, written, failed, ligands, before):
         from .. import convert
 
         ids, smiles = ligands["ligand_id"], ligands["smiles_docked"]
         columns = ["ligand_idx", "pocket", "status", "length"]
         reader = self._reader(pid)
-        for i, k, status, length in self._pose_rows("pocket_runs", pid, columns):
+        for i, k, status, length in self._pose_rows("pocket_runs", pid, columns, before):
             if status != "ok" or not length:
                 continue
             smi, lid = smiles[i].as_py(), ids[i].as_py()

@@ -269,7 +269,8 @@ def test_page_reads_only_listed_checks(two, tmp_path, monkeypatch):
     path = tmp_path / "run=1"
     shutil.copytree(two.path, path)
     expected = workspace.workspace_data(two, max_ligands=1)
-    extra = [(i, f"extra{i}", 2, 1, "invalid", False) for i in range(1000, 6000)]
+    # Off-screen checks must still reference real ligand IDs.
+    extra = [(2, "molecule10", k, m, "invalid", False) for k in range(1, 101) for m in range(1, 51)]
     write_pb_part(path, PID, [(0, "molecule2", 2, 1, "valid", True),
                               (0, "molecule2", 1, 1, "invalid", False),
                               (0, "molecule2", 2, 2, "invalid", False),

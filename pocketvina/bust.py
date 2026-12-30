@@ -728,6 +728,7 @@ class _Session:
             META_SELECT: self.select_meta})
         self.all_bits = (1 << len(self.names)) - 1
         self.res = Results(results_dir)
+        self._run_version = self.res._run_files()
         self.tmp = resolve_tmp_dir(tmp_dir)
         self.pool = _Pool(self.cfg, self.n_workers, self.timeouts, self.tmp)
         self._smiles = None
@@ -767,7 +768,7 @@ class _Session:
         if meta.get(META_POSES) not in (None, poses_sha):
             logger.info("%s: docked again since its PoseBusters checks, checking again", pid)
             return True
-        pb_records.validate(dst)
+        pb_records.validate(dst, ligands=self.res._dir.ligands_file)
         if (meta.get(META_CONFIG), meta.get(META_SELECT)) != (self.pb_config, self.select_meta):
             logger.warning("%s: keeping the PoseBusters results made with config %s, %s (overwrite=True replaces "
                            "them)", pid, meta.get(META_CONFIG), meta.get(META_SELECT))
@@ -778,8 +779,11 @@ class _Session:
     def bust(self, pid: str) -> bool:
         """Check the poses of one protein and write its table; False if it was skipped (results already there)."""
         res = self.res
+        before = res._snapshot([pid], checks=True)
+        res._check_run(self._run_version)  # cached SMILES belong to the run that started this session
         poses_sha = _poses_sha256(res, pid)  # KeyError for a protein that is not done
         if not self.needs_checks(pid, poses_sha):
+            res._check_snapshot(before)
             return False
         t0 = time.monotonic()
         poses = _select_poses(res, pid, self.select, self.top_k, self.smiles())
@@ -804,8 +808,9 @@ class _Session:
         if poses_sha:  # lets a later call (and Results) tell that the protein was docked again since
             schema = schema.with_metadata({**schema.metadata, META_POSES.encode(): poses_sha.encode()})
         local = os.path.join(self.tmp, f"{pid}.parquet")
-        candidate = pb_records.normalize(rows, schema, pid, self.target(pid))
+        candidate = pb_records.normalize(rows, schema, pid, self.target(pid), ligands=res._dir.ligands_file)
         tables.write_table(candidate, schema, local)
+        res._check_snapshot(before)
         atomic_place(local, self.target(pid))
         dt = time.monotonic() - t0
         counts = Counter(candidate["pb_status"].to_pylist())
