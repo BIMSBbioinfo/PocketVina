@@ -281,8 +281,9 @@ def _exit_with_parent(sig: Optional[int] = None) -> None:
 
 
 def _worker_main(conn, cfg: dict, parent_pid: Optional[int], tmp_dir: str, watchdog_s: float = _WATCHDOG_S):
-    """Loop of a worker process: ("protein", key, pdb_text) loads a protein, ("pose", task, payload) checks a pose
-    against it, ("stop",) or a closed pipe ends the loop; the worker also ends when its parent is gone.
+    """Signal ("ready",) after initialization. ("protein", key, pdb_text) loads a protein,
+    ("pose", task, payload) checks a pose against it. ("stop",) or a closed pipe ends the loop.
+    The worker also ends when its parent is gone.
 
     ``parent_pid``: the caller (fork, spawn); None with the "forkserver" start method, whose workers are children of
     the fork server (which ends with the caller): then that is watched. A forked worker (and its forked siblings)
@@ -296,6 +297,10 @@ def _worker_main(conn, cfg: dict, parent_pid: Optional[int], tmp_dir: str, watch
     pb = _new_posebusters(cfg)
     names = _check_names(cfg)
     protein, protein_error = None, "no protein loaded"
+    try:
+        conn.send(("ready",))
+    except (EOFError, OSError):
+        return
     while True:
         try:
             if not conn.poll(watchdog_s):
@@ -373,7 +378,8 @@ class _Worker:
                                 name="pocketvina-posebusters", daemon=True)
         self.proc.start()
         child.close()
-        self.protein = None  # key of the protein sent to it
+        self.ready = False   # initialized and able to receive the first protein
+        self.protein = None  # key of the protein assigned to it
         self.loaded = False  # that protein is loaded
         self.task = None     # (task index, attempt) being checked
         self.pending_pose = None  # held until the worker confirms the protein is loaded
@@ -447,7 +453,7 @@ class _Pool:
         w.deadline = None if timeout is None else w.started + timeout
         return True
 
-    def _receive(self, w: _Worker, key: int) -> Tuple[Optional[dict], bool]:
+    def _receive(self, w: _Worker, key: int, protein_text: str) -> Tuple[Optional[dict], bool]:
         """Return the pose result and whether the worker must be discarded.
 
         A successful protein acknowledgement starts the pending pose and has no result yet.
@@ -457,6 +463,15 @@ class _Pool:
         except (EOFError, OSError):
             code = w.exit_code()
             return dict(status="error", error=f"the PoseBusters worker process died (exit code {code})"), True
+        if msg[0] == "ready":
+            if w.ready:
+                raise RuntimeError("Unexpected second worker startup acknowledgement")
+            w.ready = True
+            if time.monotonic() >= w.deadline:
+                return None, False  # let the load timeout discard this worker before sending the input
+            if not w.send(("protein", key, protein_text)):
+                return dict(status="error", error="PoseBusters worker died before accepting the protein"), True
+            return None, False
         if msg[0] == "protein":
             if msg[1] != key or w.loaded:
                 raise RuntimeError(f"Unexpected protein acknowledgement for {msg[1]}, expected {key}")
@@ -468,7 +483,7 @@ class _Pool:
                 return dict(status="error", error="PoseBusters worker died before accepting the pose"), True
             # Drain an immediate pose reply before scheduling another protein load.
             if w.conn.poll(0):
-                return self._receive(w, key)
+                return self._receive(w, key, protein_text)
             return None, False
         if not w.loaded or msg[1] != w.task[0]:
             raise RuntimeError(f"PoseBusters worker answered for pose {msg[1]}, expected {w.task[0]}")
@@ -525,9 +540,11 @@ class _Pool:
                     # Sending a large pose while the worker is loading can block the pipe and
                     # prevent the parent from enforcing any deadline.
                     w.protein, w.loaded, w.pending_pose = key, False, payload
-                    ok = w.send(("protein", key, protein_text))
                     w.started = time.monotonic()
                     w.deadline = w.started + PROTEIN_LOAD_TIMEOUT
+                    # A new worker may still be initializing. Sending a large input now could
+                    # fill its pipe and keep this thread from enforcing any worker's deadline.
+                    ok = not w.ready or w.send(("protein", key, protein_text))
                 else:
                     ok = self._send_pose(w, payload)
                 if not ok:
@@ -553,7 +570,7 @@ class _Pool:
             wait_s = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
             ready = wait_connections([w.conn for w in busy], wait_s)
             for w in [w for w in busy if w.conn in ready]:
-                result, discard = self._receive(w, key)
+                result, discard = self._receive(w, key, protein_text)
                 if result is None:
                     continue
                 i = w.task[0]

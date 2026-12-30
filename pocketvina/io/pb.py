@@ -1,6 +1,7 @@
 """One current PoseBusters record per pose, shared by readers and the atomic writer."""
 import glob
 import os
+from collections.abc import Mapping
 
 import pyarrow as pa
 
@@ -39,6 +40,9 @@ def _collect(con, raw, params, parts, columns, ligands=None):
         if pa.types.is_integer(field.type):
             # Comparing VARCHAR and INTEGER directly can round the string a second time.
             invalid.append(f"TRY_CAST({raw_field} AS DOUBLE) IS DISTINCT FROM {cast}")
+        elif pa.types.is_boolean(field.type):
+            # DuckDB casts every nonzero number to true, which can hide a malformed duplicate.
+            invalid.append(f"coalesce(TRY_CAST({raw_field} AS DOUBLE) NOT IN (0, 1), false)")
     projection = ", ".join(dict.fromkeys((*PB_KEY, "ligand_id", *columns)))
     # Grouping compares NULLs equally and distinguishes a stored NaN from NULL. Ordinals restore input order
     # only after equality has been established. A replacement cannot change the data between check and use.
@@ -75,6 +79,8 @@ def _collect(con, raw, params, parts, columns, ligands=None):
 
 def _load(con, files, columns, ligands):
     """Read each part once. Keep only the keys and requested fields after checking complete records."""
+    import duckdb
+
     parts = [(os.path.splitext(os.path.basename(f))[0], f) for f in dict.fromkeys(map(os.fspath, files))]
     names = tables.POSEBUSTERS.names if columns is None else [tables.POSEBUSTERS.field(c).name for c in columns]
     con.register("_pb_parts", pa.table({"_part": range(len(parts)), "_owner": [p for p, _ in parts],
@@ -84,7 +90,24 @@ def _load(con, files, columns, ligands):
              FROM read_parquet(?, filename=true, file_row_number=true, union_by_name=true, hive_partitioning=false) r
              JOIN _pb_parts p ON r.filename = p._path"""
     # DuckDB expands globs even in a bound list. Join on the original filenames.
-    _collect(con, raw, [[glob.escape(f) for _, f in parts]], parts, names, ligands)
+    try:
+        _collect(con, raw, [[glob.escape(f) for _, f in parts]], parts, names, ligands)
+    except (duckdb.BinderException, PoseBustersIntegrityError) as error:
+        # A missing column causes a binding error if absent everywhere. Otherwise union_by_name
+        # fills it with NULL. Inspect individual schemas only on these error paths.
+        import pyarrow.parquet as pq
+
+        candidates = parts
+        if isinstance(error, PoseBustersIntegrityError):
+            if error.category != "invalid-record":
+                raise
+            candidates = [(error.protein, error.path)]
+        for owner, path in candidates:
+            present = set(pq.read_schema(path).names)
+            missing = [f.name for f in tables.POSEBUSTERS if not f.nullable and f.name not in present]
+            if missing:
+                raise PoseBustersIntegrityError("missing-columns", owner, path, missing) from None
+        raise
     con.unregister("_pb_parts")
     return f"SELECT {', '.join(names) or '1 AS _empty'} FROM _pb_records"
 
@@ -131,8 +154,18 @@ def normalize(rows, schema, owner, path, *, ligands=None):
     import duckdb
 
     table = tables.to_arrow(rows, schema)
+    # Arrow also treats every nonzero number as true. Validate the original array before
+    # duplicate detection, while keeping the declared schema for the returned table.
+    candidate = table
+    values = None
+    if isinstance(rows, pa.Table) and "pb_valid" in rows.column_names:
+        values = rows["pb_valid"]
+    elif isinstance(rows, Mapping):
+        values = rows.get("pb_valid")
+    if isinstance(values, (pa.Array, pa.ChunkedArray)) and not pa.types.is_boolean(values.type):
+        candidate = table.set_column(schema.get_field_index("pb_valid"), "pb_valid", values)
     with duckdb.connect() as con:
-        con.register("_candidate", table)
+        con.register("_candidate", candidate)
         raw = "SELECT *, ? AS _owner, 0 AS _part, row_number() OVER () - 1 AS _pos FROM _candidate"
         _collect(con, raw, [owner], [(owner, os.fspath(path))], [], ligands)
         positions = _arrow(con.sql("SELECT _pos FROM _pb_records ORDER BY _pos")).column(0)

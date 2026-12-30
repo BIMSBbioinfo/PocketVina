@@ -1413,3 +1413,25 @@ def test_duckdb_bounds_snapshot_threads_only(res_copy, monkeypatch, threads):
         assert con.execute(setting).fetchall() == [(threads,)]
         with con.cursor() as child:
             assert child.execute(setting).fetchall() == [(threads,)]
+
+
+@pytest.mark.parametrize("method", ["pose_block", "pose_model", "top_sdf"])
+def test_pose_lookup_rejects_ligands_replaced_during_lookup(res_copy, monkeypatch, method):
+    """A forced change of ligand order revokes the protein commit but leaves its pose file on disk."""
+    r = res_copy
+    original = r.ligand_idx
+    rows = r.ligands().to_dict("records")
+    rows[0]["ligand_id"], rows[1]["ligand_id"] = NAMES[1], NAMES[0]
+
+    def change_run(ligand):
+        monkeypatch.setattr(r, "ligand_idx", original)
+        r._dir.init_run(r.manifest()["params"], rows, force=True)
+        assert not r.proteins()
+        return original(ligand)
+
+    monkeypatch.setattr(r, "ligand_idx", change_run)
+    args = {"pose_block": (2,), "pose_model": (2, 1), "top_sdf": ()}[method]
+    with pytest.raises(OSError, match="changed"):
+        getattr(r, method)(PID, NAMES[1], *args)
+    with pytest.raises(KeyError, match="not docked"):
+        getattr(r, method)(PID, NAMES[1], *args)

@@ -88,3 +88,39 @@ def test_bad_value_cannot_hide_behind_projection_or_rounding(tmp_path, column, v
     pq.write_table(data.set_column(SCHEMA.get_field_index(column), column, replacement), path)
     with pytest.raises(pb.PoseBustersIntegrityError, match="invalid-record"):
         pb.read([path], ["ligand_id"])
+
+
+@pytest.mark.parametrize("values", [[1, 2], [1.0, 0.5], [1, -1]])
+def test_non_boolean_validity_cannot_hide_behind_projection(tmp_path, values):
+    path = tmp_path / "p.parquet"
+    table = tables.to_arrow([ROW, ROW], SCHEMA)
+    data = table.set_column(SCHEMA.get_field_index("pb_valid"), "pb_valid", pa.array(values))
+    pq.write_table(data, path)
+    with pytest.raises(pb.PoseBustersIntegrityError, match="invalid-record"):
+        pb.read([path], ["ligand_id"])
+
+
+def test_missing_required_column_reports_part(tmp_path):
+    path = tmp_path / "p.parquet"
+    pq.write_table(tables.to_arrow([ROW], SCHEMA).drop(["pb_status"]), path)
+    with pytest.raises(pb.PoseBustersIntegrityError, match="pb_status") as exc:
+        pb.read([path], ["ligand_id"])
+    assert exc.value.protein == "p" and exc.value.path == str(path)
+
+
+def test_invalid_arrow_validity_rejected_before_normalization(tmp_path):
+    table = tables.to_arrow([ROW, ROW], SCHEMA)
+    for values in ([1, 2], [1.0, 0.5]):
+        data = table.set_column(SCHEMA.get_field_index("pb_valid"), "pb_valid", pa.array(values))
+        with pytest.raises(pb.PoseBustersIntegrityError, match="invalid-record"):
+            pb.normalize(data, SCHEMA, "p", tmp_path / "p.parquet")
+
+
+def test_missing_required_column_in_one_part(tmp_path):
+    good = tmp_path / "q.parquet"
+    bad = tmp_path / "p.parquet"
+    tables.write_table([dict(ROW, protein_id="q")], SCHEMA, good)
+    pq.write_table(tables.to_arrow([ROW], SCHEMA).drop(["pb_status"]), bad)
+    with pytest.raises(pb.PoseBustersIntegrityError, match="pb_status") as exc:
+        pb.read([good, bad], ["ligand_id"])
+    assert exc.value.protein == "p" and exc.value.path == str(bad)

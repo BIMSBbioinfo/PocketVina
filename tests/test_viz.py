@@ -800,3 +800,29 @@ def test_no_files_in_package_dir():
     pkg = os.path.dirname(viz.__file__)
     assert not [n for n in os.listdir(pkg) if n.endswith((".html", ".mvsj", ".mvsx", ".sdf"))]
 
+
+
+@pytest.mark.parametrize("method", ["show", "show_modes", "to_html"])
+def test_view_rejects_reimport_during_read(results_dir, real_run, tmp_path, monkeypatch, method):
+    """The score, pose and structure of a scene must all belong to the same commit."""
+    path = copy_results(results_dir, tmp_path / "results")
+    legacy = tmp_path / "legacy"
+    shutil.copytree(real_run.root, legacy)
+    source = legacy / real_run.output("molecule2", 2).relative_to(real_run.root)
+    source.write_bytes(source.read_bytes().replace(b"-6.3", b"-8.3", 1))
+    original = viz._best
+
+    def replace_after_score(*args):
+        old = original(*args)
+        monkeypatch.setattr(viz, "_best", original)
+        import_legacy(str(legacy), path, str(real_run.smiles_csv), force=True)
+        assert old == (2, 1, -6.3) and original(*args) == (2, 1, -8.3)
+        return old
+
+    target = tmp_path / "view.html"
+    target.write_text("previous")
+    monkeypatch.setattr(viz, "_best", replace_after_score)
+    kwargs = {"path": target} if method == "to_html" else {}
+    with Results(path) as r, pytest.raises(OSError, match="results changed"):
+        getattr(viz, method)(r, PID, "molecule2", pocket=None, backend="py3dmol", **kwargs)
+    assert target.read_text() == "previous"
