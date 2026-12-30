@@ -1119,6 +1119,20 @@ def test_best_csv_preserves_check_order_and_quoting(res_copy, tmp_path, monkeypa
     assert rows[-1]["vina"] == "-6.3" and rows[0]["best_pocket"] == ""
 
 
+def test_ordered_batches_with_legacy_duckdb(monkeypatch):
+    """DuckDB 1.3.2 relations expose fetch_arrow_reader, without to_arrow_reader or fetch_record_batch."""
+    import duckdb
+
+    relation = duckdb.DuckDBPyRelation
+    reader = getattr(relation, "to_arrow_reader", None) or relation.fetch_arrow_reader
+    monkeypatch.setattr(relation, "fetch_arrow_reader", reader, raising=False)
+    monkeypatch.delattr(relation, "to_arrow_reader", raising=False)
+    monkeypatch.delattr(relation, "fetch_record_batch", raising=False)
+    monkeypatch.setattr(results_mod, "_CSV_BATCH_SIZE", 2)
+    batches = list(results_mod._ordered_batches("SELECT i FROM range(5) t(i) ORDER BY i DESC"))
+    assert [b.column(0).to_pylist() for b in batches] == [[4, 3], [2, 1], [0]]
+
+
 def test_combined_csv_sorts_across_batches(res_copy, tmp_path, monkeypatch):
     root = Path(res_copy.path, "tables")
     part = root / "modes" / f"{PID}.parquet"

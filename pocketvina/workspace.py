@@ -38,6 +38,7 @@ from typing import List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 from . import pdbqt
 from .io import sas
@@ -280,7 +281,8 @@ def _listed(res: Results, pids: Sequence[str], max_ligands: Optional[int], selec
             rows = pd.concat(tops, ignore_index=True)
         if len(rows):
             listed = rows[["protein_id", "ligand_idx"]]
-            con.register("pv_listed", listed)
+            # DuckDB 1.3 cannot register pandas 3 string columns directly.
+            con.register("pv_listed", pa.Table.from_pandas(listed, preserve_index=False))
             # Across proteins: the listed ligands' pairs in every protein of the run. rank(): proteins with the same
             # score share the smallest rank of their block, and n_tied_proteins says how many share it
             across = con.execute(f"""
@@ -327,7 +329,7 @@ def _posebusters(res: Results, rows: pd.DataFrame) -> dict:
     con = duckdb.connect()
     try:
         pb.install(con, files, [*pb.PAIR_COLUMNS, "pb_mask", "pb_na_mask", "failed_checks"])
-        con.register("pv_pb_keys", keys)
+        con.register("pv_pb_keys", pa.Table.from_pandas(keys, preserve_index=False))
         checked = con.execute("""
             SELECT pb.protein_id, pb.ligand_idx, pb.pocket, pb.mode, pb.pb_status, pb.pb_valid,
                    pb.pb_mask, pb.pb_na_mask, pb.failed_checks

@@ -135,8 +135,8 @@ def _ordered_batches(query: str, pb_files=None):
         if pb_files:
             pb.install(con, pb_files, pb.PAIR_COLUMNS)
         relation = con.sql(query)
-        # Older DuckDB releases expose the batch reader as fetch_record_batch.
-        read = getattr(relation, "to_arrow_reader", None) or relation.fetch_record_batch
+        # DuckDB 1.3.2 exposes fetch_record_batch on connections only.
+        read = getattr(relation, "to_arrow_reader", None) or relation.fetch_arrow_reader
         with read(_CSV_BATCH_SIZE) as reader:
             yield from reader
 

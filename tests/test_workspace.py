@@ -246,6 +246,23 @@ def test_data_of_several_proteins_with_posebusters_only_where_checked(two):
     assert set(extra["ligands"]) == {"0", "1"}
 
 
+def test_workspace_with_pandas_strings_and_older_duckdb(two, monkeypatch):
+    """DuckDB 1.3.2 rejects pandas 3's str dtype when registering a DataFrame."""
+    import duckdb
+
+    register = duckdb.DuckDBPyConnection.register
+
+    def legacy_register(con, name, obj, *args, **kwargs):
+        if isinstance(obj, pd.DataFrame) and any(str(dtype) == "str" for dtype in obj.dtypes):
+            pytest.fail(f"{name} has a pandas str column")
+        return register(con, name, obj, *args, **kwargs)
+
+    monkeypatch.setattr(duckdb.DuckDBPyConnection, "register", legacy_register)
+    data = workspace.workspace_data(two, max_ligands=1)
+    assert [p["id"] for p in data["proteins"]] == [PID2, PID]
+    assert [p["rows"][0]["pb"] is not None for p in data["proteins"]] == [False, True]
+
+
 def test_page_reads_only_listed_checks(two, tmp_path, monkeypatch):
     import duckdb
 
