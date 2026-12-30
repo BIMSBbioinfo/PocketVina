@@ -13,6 +13,9 @@
 
 ### Fixed
 
+- Pose reads and 3D views reject results that change during a forced reimport. PoseBusters reports
+  missing required columns and invalid numeric validity flags. The protein load timeout also covers
+  waiting for a new worker to initialize before transferring a large input.
 - Atlas releases partial outputs after worker errors, discards pending retries on cancellation
   and stops workers if Ctrl-C interrupts shutdown
   ([#44](https://github.com/BIMSBbioinfo/PocketVina/pull/44)).

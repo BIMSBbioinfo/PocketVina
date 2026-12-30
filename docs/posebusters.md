@@ -108,7 +108,8 @@ pb[["ligand_id", "pocket", "mode", "pb_status", "failed_checks"]]
 
 ## Protein loading and timeouts
 
-Each worker has 600 seconds to load a protein. The timer for a pose starts
+Each worker has 600 seconds to load a protein. For a new worker this includes
+waiting for it to finish initialization before sending the protein. The timer for a pose starts
 after the worker confirms the load and receives the pose. A failed load does
 not use up a pose retry. Disabling pose timeouts leaves the load limit in place.
 
@@ -142,8 +143,10 @@ The columns `pb_mask` and `pb_na_mask` store each check as one bit: passed, or n
 ### Resolving conflicting checks
 
 Each pose has one current check result. If rows disagree, identify another protein or ligand,
-lack a required value or contain a fractional index or mask, PocketVina raises `PoseBustersIntegrityError` (a `ValueError`) with the protein,
-file and pose key. Identical rows count once. See the [stored fields](output-format.md#posebusters).
+lack a required value, contain a fractional index or mask, or have a numeric `pb_valid` other than 0 or 1,
+PocketVina raises `PoseBustersIntegrityError` (a `ValueError`) with the protein, file and pose key.
+If a required column is missing, the error lists the missing names. Identical rows count once.
+See the [stored fields](output-format.md#posebusters).
 
 A read checks every row and column of the selected current files, even for a limited ranking or
 a page showing only the first few ligands. Stale and uncommitted parts are excluded. Reading

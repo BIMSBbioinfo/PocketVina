@@ -839,8 +839,10 @@ def _scene(results, protein, ligand, pocket, mode, backend, width, height, pocke
     backend = _backend(backend)
     with _results(results) as res:
         protein = _check_protein(res, protein)
+        before = res._snapshot([protein])
         pose = _load_pose(res, protein, ligand, pocket, mode)
         receptor = _receptor(res, protein)
+        res._check_snapshot(before)
     residues = near_residues(receptor.atoms, pose.xyz, radius)
     if backend == "molstar":
         return _molstar_view(receptor, pose, residues, surface=surface, width=width, height=height,
@@ -893,12 +895,14 @@ def show_modes(results: ResultsArg, protein: str, ligand, pocket: Optional[int],
         raise ValueError(f"ui must be one of {MOLSTAR_UIS}, got {ui!r}")
     with _results(results) as res:
         protein = _check_protein(res, protein)
+        before = res._snapshot([protein])
         i = res.ligand_idx(ligand)
         lid = res.ligand_id(i)
         if pocket is None:
             pocket = _best(res, protein, i, lid)[0]
         poses = _pocket_poses(res, protein, i, lid, pocket, None)
         receptor = _receptor(res, protein)
+        res._check_snapshot(before)
     if backend == "molstar":
         per_pose = [near_residues(receptor.atoms, p.xyz, radius) for p in poses]
         return _molstar_modes(receptor, poses, per_pose, radius=radius, surface=surface, width=width,

@@ -469,6 +469,7 @@ def protein_load_clock(monkeypatch, tmp_path):
                 self.conn = self
                 self.proc = SimpleNamespace(join=lambda timeout: None)
                 self.protein = self.task = self.deadline = self.started = None
+                self.ready = True
                 self.loaded = False
                 self.messages = []
 
@@ -1167,3 +1168,16 @@ def test_recommit_during_checks_preserves_destination(imported, tmp_path, monkey
     with pytest.raises(OSError, match="results changed"):
         bust.bust_results(path, overwrite=True)
     assert part.read_bytes() == original
+
+
+def test_protein_load_budget_includes_worker_startup(protein_load_pool, monkeypatch):
+    """Sending a large first input must not block supervision while a new worker initializes."""
+    def delayed(cfg):
+        time.sleep(0.6)
+        return SimpleNamespace(config=cfg)
+
+    monkeypatch.setattr(bust, "_new_posebusters", delayed)
+    pool, starts = protein_load_pool(lambda *args: object(), workers=1, timeouts=(None,))
+    result, = pool.check("x" * (4 * 1024 * 1024), [lambda: ("sdf", 0)])
+    assert result.get("status") == "timeout"
+    assert starts.value == 0 and not pool.workers

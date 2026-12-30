@@ -739,10 +739,19 @@ class Results:
         self._reader_signatures[pid] = signature
         return reader
 
-    def _block(self, protein, ligand, pocket) -> bytes:
+    def _pose_reader(self, protein, ligand):
+        # A forced reimport can refresh the ligand index while the old pose file is still on disk.
+        # Compare with the run from before the lookup, even if ligand_idx refreshed this Results.
+        version = self._run_files()
         pid, i = self._protein(protein), self.ligand_idx(ligand)
         reader = self._reader(pid)
-        self._check_run(self._run_version)
+        self._check_run(version)
+        if not self._dir.is_done(pid):
+            raise OSError(f"results changed while opening poses for {pid}, retry the operation")
+        return pid, i, reader
+
+    def _block(self, protein, ligand, pocket) -> bytes:
+        pid, i, reader = self._pose_reader(protein, ligand)
         k = operator.index(pocket)
         if not 1 <= k <= reader.K or i >= reader.N:
             raise KeyError(f"{pid}: no pocket {k} for ligand_idx {i} (pockets 1..{reader.K}, {reader.N} ligands)")
@@ -761,9 +770,7 @@ class Results:
 
     def top_sdf(self, protein: str, ligand) -> Optional[str]:
         """SDF of the ligand's highest-affinity pose in the protein (section A), or None if there is none."""
-        pid, i = self._protein(protein), self.ligand_idx(ligand)
-        reader = self._reader(pid)
-        self._check_run(self._run_version)
+        _, i, reader = self._pose_reader(protein, ligand)
         if i >= reader.N:
             return None
         data = reader.top(i)
