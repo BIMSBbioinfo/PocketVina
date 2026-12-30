@@ -24,11 +24,16 @@ results/
     posebusters/<protein_id>.parquet  after PoseBusters checks
 ```
 
-A protein is done when its `manifest/<protein_id>.json` exists. A new run skips the done proteins.
+To resume an interrupted run, use the same inputs and output folder. PocketVina skips any protein with a
+`manifest/<protein_id>.json` file. It does not check whether the structure or pocket file has changed under the
+same name. You can change the GPUs, temporary folder and timeouts when resuming.
 
-A folder holds one run. `MANIFEST.json` keeps the settings that change the results, such as box, seed, pockets and
-P2Rank model. Docking into the folder with other settings or ligands is refused. Use a new folder, or `--force` to
-replace the run. You can change the GPUs, the temp folder and the timeouts.
+Use a **new output folder** when changing inputs, docking settings or engine versions. For example, starting
+in a fresh folder after upgrading from 0.4.9 to 0.5.0 keeps results from the two engines separate.
+
+PocketVina normally refuses changes to the ligand list or settings such as the seed, box size or P2Rank model.
+`--force` replaces the run definition in `MANIFEST.json`. If the ligand IDs and input SMILES are unchanged and
+in the same order, completed proteins stay in place even when the settings change.
 
 ## Reading results
 
@@ -101,15 +106,27 @@ res.sas("1fbl")
 
 `Results` reads only the proteins that are done.
 
+A saved selection keeps its poses in memory. If the run or selected protein has been replaced,
+call `select()` again before showing it, checking it or exporting its protein. Exporting just the
+saved poses still works. If a reader reports that results changed during a read or export, retry
+after the writer finishes. A failed CSV export preserves the previous regular file. A symlink
+continues to point to its target. Pipes and devices receive the stream directly. A multi-file
+SDF or PDBQT export can leave files already written.
+
 ### DuckDB
 
-`Results.duckdb()` gives you a DuckDB connection with one view per table:
+`Results.duckdb()` opens a DuckDB connection to the committed results.
 
 ```python
 con = res.duckdb()
 ```
 
-Run SQL over these views. `.df()` gives the rows as a pandas DataFrame, here the 10 protein x ligand pairs with the
+When current PoseBusters checks exist, the connection and its cursors share a snapshot of
+`pairs`, `ligands` and `posebusters`. This uses extra memory, including the stored ligand structures.
+Other tables are read from their original file lists on demand. Reconnect after adding or replacing
+proteins or updating checks, especially before joining a snapshot with other tables.
+
+`.df()` gives the rows as a pandas DataFrame, here the 10 protein x ligand pairs with the
 lowest Vina score:
 
 ```python
@@ -161,6 +178,9 @@ pocketvina export --results results --what all --format csv --out tables
 ```
 
 In Python, use `res.export(out_dir, what=..., fmt=...)` and `res.to_combined_csv(path)`.
+Both CSV exports write batches to a temporary file in the destination folder. If an
+export fails, the previous CSV stays in place. Allow enough space for the new file
+alongside the previous one.
 
 ## Tables
 
@@ -255,6 +275,17 @@ The highest-affinity pose of each ligand in each protein.
 results they also add `pb_valid`.
 
 ### posebusters
+
+Each current protein file contains one logical record per `(protein_id, ligand_idx, pocket, mode)`.
+The `protein_id` must match the file name without the `.parquet` suffix. Each `ligand_idx` must identify the
+stored `ligand_id` in the run's ligand table. Required fields cannot be null. Fractional indices and
+masks are rejected before rounding. The `-1` values for an absent pose remain valid.
+Identical records in older files count once, in first occurrence order.
+Equality covers every column in the schema below, including masks, runtime and diagnostics, after
+conversion to the declared types. Two nulls compare equal, as do two stored NaNs. A null and a NaN
+are different. Numeric comparisons use no tolerance.
+
+See [resolving conflicting checks](posebusters.md#conflicting-checks) for recovery.
 
 Written by `pocketvina bust` or `posebusters=True`. See [PoseBusters checks](posebusters.md).
 

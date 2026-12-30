@@ -34,6 +34,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -174,9 +175,20 @@ def _write_csv(df, path: str) -> None:
     if path == "-":
         click.echo(df.to_csv(index=False), nl=False)
         return
+    from .io.results import _csv_target
+
     path = os.path.abspath(os.path.expanduser(path))
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    df.to_csv(path, index=False)
+    target, mode = _csv_target(path)
+    if mode is None:
+        df.to_csv(path, index=False)
+    else:
+        # Keep the original basename so pandas infers compression and names archive members as before.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(target)) as staging:
+            tmp = os.path.join(staging, os.path.basename(path))
+            os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode))
+            df.to_csv(tmp, index=False)
+            os.replace(tmp, target)
     click.echo(f"{len(df)} rows written to {path}")
 
 
@@ -643,7 +655,7 @@ def bust(ctx, results, select, top_k, pb_config, workers, timeouts, overwrite, p
     Writes tables/posebusters/<protein_id>.parquet; proteins that have it already are skipped unless --overwrite.
     """
     _setup_logging(ctx)
-    with _user_errors():
+    with _user_errors((OSError,)):
         from . import bust as pb
         from .io.results import Results
 
@@ -690,7 +702,7 @@ def show(ctx, results, protein, ligand, pocket, mode, out, backend):
     _setup_logging(ctx)
     if mode is not None and pocket is None:
         raise click.UsageError("--mode needs --pocket (without --pocket the highest-affinity pose is shown)")
-    with _user_errors():
+    with _user_errors((OSError,)):
         from . import viz
         from .io.results import Results
 
@@ -716,7 +728,7 @@ def show(ctx, results, protein, ligand, pocket, mode, out, backend):
 def export(ctx, results, what, fmt, out, proteins):
     """Export poses or tables as plain files (one folder per protein)."""
     _setup_logging(ctx)
-    with _user_errors():
+    with _user_errors((OSError,)):
         from .io.results import Results
 
         with Results(results) as res:
@@ -824,7 +836,7 @@ def info(ctx, results, proteins, as_json):
     proteins of the run's list that are not done.
     """
     _setup_logging(ctx)
-    with _user_errors():
+    with _user_errors((OSError,)):
         data = results_info(results, proteins)
     if as_json:
         click.echo(json.dumps(data, indent=2, sort_keys=True))
@@ -860,7 +872,7 @@ def query(ctx, sql, results, top, proteins, csv_path):
         for name in ("top", "proteins"):
             if ctx.get_parameter_source(name) == ParameterSource.COMMANDLINE:
                 raise click.UsageError(f"--{name.rstrip('s')} applies to 'query best' only")
-    with _user_errors():
+    with _user_errors((OSError,)):
         from .io.results import Results
 
         with Results(results) as res:
@@ -878,10 +890,10 @@ def query(ctx, sql, results, top, proteins, csv_path):
                     raise CliError(f"query failed: {e}") from None
                 finally:
                     con.close()
-    if csv_path:
-        _write_csv(df, csv_path)
-    else:
-        _echo_table(df)
+        if csv_path:
+            _write_csv(df, csv_path)
+        else:
+            _echo_table(df)
 
 
 # --- import-legacy -------------------------------------------------------------------------------------------------

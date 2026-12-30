@@ -1330,3 +1330,97 @@ def test_completed_queue_slow_writer(tmp_path, example_dir, fake_engine_env, stu
         assert not (out / "manifest" / f"{FIXTURE_ID}.json").exists()
         run(plist, smiles, out, tmp_path, **settings)
     assert_same_results(reference, out, [FIXTURE_ID])
+
+
+@pytest.mark.parametrize("error", [OSError, pipeline.RunAborted, KeyboardInterrupt, SystemExit])
+def test_completed_queue_worker_error(tmp_path, example_dir, stubs, use_gpus, monkeypatch, error):
+    """A handled worker error must release partially read outputs without waiting for cyclic GC."""
+    import gc
+    import weakref
+
+    class Payload(dict):
+        pass
+
+    payloads = []
+
+    def fail(eng, call, slot, env):
+        partial = Payload(x=b"partial")
+        payloads.append(weakref.ref(partial))
+        raise error("read failed")
+
+    use_gpus(fake_gpus(1))
+    monkeypatch.setattr(pipeline, "_run_call", fail)
+    plist, smiles = make_inputs(tmp_path, example_dir, ligands=("molecule1",), proteins=[FIXTURE_RECEPTOR])
+    pv = PocketVinaGPU(atlas_config(plist, smiles, tmp_path / "out", tmp_path / "tmp", top_pockets=1, procs_per_gpu=1))
+    if error is OSError:
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            pipeline.run_atlas(pv)
+            assert pv.failed_proteins == {FIXTURE_ID: "OSError: read failed"}
+            assert len(payloads) == 1 and payloads[0]() is None
+        finally:
+            if enabled:
+                gc.enable()
+    else:
+        with pytest.raises(error, match="read failed"):
+            pipeline.run_atlas(pv)
+        assert pv.failed_proteins == {}
+    assert not os.listdir(tmp_path / "tmp")
+    assert not any(t.name.startswith("pocketvina-slot") for t in threading.enumerate())
+
+
+def test_cancel_during_slot_retry(tmp_path, monkeypatch):
+    """Cancel after a worker decides to retry but before it puts the call back on the queue."""
+    retrying, closing = threading.Event(), threading.Event()
+
+    def fail(eng, call, slot, env):
+        return pipeline._CallOutput(engine.EngineResult(1, 0, OOM_LINE), {}, {}, None)
+
+    slots = [pipeline._Slot(f"slot{i}", None, str(tmp_path), None) for i in range(2)]
+    pool = pipeline._SlotPool(slots, pipeline._Engine((20, 20, 20), 1, 7, 1, None))
+    gpu_failed = pool._gpu_failed
+
+    def pause_retry(*args):
+        decision = gpu_failed(*args)
+        if decision == (True, True):
+            retrying.set()
+            assert closing.wait(10)
+        return decision
+
+    monkeypatch.setattr(pipeline, "_run_call", fail)
+    monkeypatch.setattr(pool, "_gpu_failed", pause_retry)
+    monkeypatch.setattr(pipeline, "_kill_engines", lambda marker: closing.set())
+    pocket = pipeline.Pocket(1, "test", 0, None, (0, 0, 0), None)
+    try:
+        pool.submit(pipeline._Call("p", "", pocket, 1, "", {"x": 0}), 1)
+        assert retrying.wait(10)
+    finally:
+        pool.close(cancel=True)
+    assert not pool.alive() and pool.results.empty()
+    assert pool.n_queued == 0 and not pool._retired_by
+
+
+def test_cancel_after_interrupted_close(tmp_path, monkeypatch):
+    """The finally block in _Docking.run can still stop workers if Ctrl-C interrupts normal shutdown."""
+    slot = pipeline._Slot("s", None, str(tmp_path), None)
+    pool = pipeline._SlotPool([slot], pipeline._Engine((20, 20, 20), 1, 7, 1, None))
+
+    put = pool._tasks.put
+
+    def interrupt(item):
+        monkeypatch.setattr(pool._tasks, "put", put)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pool._tasks, "put", interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            try:
+                pool.close()
+            finally:
+                pool.close(cancel=True)
+        assert not pool.alive()
+    finally:
+        if pool.alive():  # A regression must not leave the worker waiting for a stop marker.
+            pool._tasks.put(((0, 0), None))
+            pool._threads[0].join(timeout=10)

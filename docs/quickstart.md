@@ -41,11 +41,8 @@ molecule2,CC(C)(C)NCC(O)c1ccc(O)c(CO)c1
 
 ### Make the protein list
 
-Activate the environment:
-
-```bash
-conda activate pocketvina
-```
+Use the Python environment where you installed PocketVina. If you followed the
+[Conda instructions](installation.md#conda-packages), run `conda activate pocketvina`.
 
 List the example proteins in `proteins.txt`, one structure file per line:
 
@@ -275,9 +272,10 @@ results/
 └── tables/                    # Parquet tables: ligands, proteins, pockets, pocket_runs, modes, pairs
 ```
 
-If you run the same code again, it skips the proteins that are done. So a stopped run resumes. You can read the
-tables with pandas or DuckDB, see [Results format](output-format.md). Without `output_format="atlas"`, PocketVina writes the
-output folder of version 0.1.
+To resume an interrupted run, rerun the same code with the same inputs. PocketVina skips completed proteins.
+Use a new output folder if you change a structure, pocket file, docking setting or engine version.
+See [Results format](output-format.md#results-directory) for details and examples with pandas and DuckDB.
+Without `output_format="atlas"`, PocketVina writes the output folder of version 0.1.
 
 ## Command line
 

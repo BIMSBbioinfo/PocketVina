@@ -1,0 +1,22 @@
+name: Set up native wheel tools
+description: Use the same isolated CPython and packaging tools on Linux and Apple silicon.
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@v10.4.2
+      with:
+        version: "0.13.12"
+        require-checksums: "true"
+        enable-cache: "false"
+    - name: Prepare the wheel build environment
+      shell: bash
+      run: |
+        set -euo pipefail
+        # The runner's cached Python can require a newer glibc than the build container.
+        tools="$RUNNER_TEMP/wheel-tools"
+        uv venv --managed-python --python 3.12.16 "$tools"
+        uv pip install --python "$tools/bin/python" --only-binary :all: --strict \
+          -c .github/constraints.txt build setuptools twine
+        # Match the clean library search path used by linux-wheel.sh.
+        env -u LD_LIBRARY_PATH "$tools/bin/python" -m build --version
+        echo "$tools/bin" >> "$GITHUB_PATH"

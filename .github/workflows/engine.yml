@@ -35,8 +35,8 @@ jobs:
         # a login shell activates the micromamba environment
         shell: bash -el -o pipefail {0}
     steps:
-      - uses: actions/checkout@v7
-      - uses: mamba-org/setup-micromamba@v3
+      - uses: actions/checkout@v7.0.1
+      - uses: mamba-org/setup-micromamba@v3.2.1
         with:
           environment-name: engine
           # cxx-compiler >= 2: plain gcc/g++ in the environment's bin/ (the Makefile's default CXX=gcc is conda's).

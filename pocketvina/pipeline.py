@@ -888,18 +888,13 @@ class _SlotPool:
         Running engines are killed on Linux. On other platforms we wait for them to exit.
         """
         with self._lock:  # no slot is started again from now on (see _gpu_failed)
-            if self._closed:
+            # Ctrl-C can interrupt normal shutdown before the stop markers reach all workers.
+            if self._closed and not (cancel and self.alive()):
                 return
             self._closed = True
             if cancel:
                 self._stop.set()
             threads = list(self._threads)
-        if cancel:
-            while True:
-                try:
-                    self._tasks.get_nowait()
-                except queue.Empty:
-                    break
         for _ in threads:
             self._tasks.put(((-math.inf if cancel else math.inf, next(self._seq)), None))
         told = False
@@ -913,12 +908,15 @@ class _SlotPool:
                     told = True
 
         if cancel:
-            # Only drain after joining. A put already in progress could otherwise refill the queue.
-            while True:
-                try:
-                    self.results.get_nowait()
-                except queue.Empty:
-                    break
+            # A worker may still be requeuing a retry or publishing a result when cancellation starts.
+            # The stop markers take priority over pending calls, so drain both queues after joining.
+            self._retired_by.clear()
+            for pending in (self._tasks, self.results):
+                while True:
+                    try:
+                        pending.get_nowait()
+                    except queue.Empty:
+                        break
 
 
 # --- proteins ------------------------------------------------------------------------------------------------------
@@ -1306,10 +1304,13 @@ class _Docking:
             return
         job.pending -= 1
         if job.error is None:
-            try:
-                if done.error is not None:
+            if done.error is not None:
+                # Re-raising a handled error would link its traceback back to done and retain partial outputs.
+                if isinstance(done.error, RunAborted) or not isinstance(done.error, Exception):
                     raise done.error
-                if done.output is not None:
+                job.error = f"{type(done.error).__name__}: {done.error}"
+            elif done.output is not None:
+                try:
                     ok, n_out, failure = _record_call(job.writer, self.lig, self.eng, call, done.output)
                     job.n_runs += 1
                     job.n_outputs += n_out
@@ -1318,10 +1319,11 @@ class _Docking:
                         job.last_failure = failure
                         logger.warning("%s pocket %d batch %d: %s", call.protein_id, call.pocket.rank, call.batch_no,
                                        failure)
-            except RunAborted:
-                raise
-            except Exception as e:
-                job.error = f"{type(e).__name__}: {e}"
+                except RunAborted:
+                    raise
+                except Exception as e:
+                    job.error = f"{type(e).__name__}: {e}"
+            if job.error is not None:
                 self.pool.drop(call.protein_id)
         if job.pending == 0:
             self._finish(job)

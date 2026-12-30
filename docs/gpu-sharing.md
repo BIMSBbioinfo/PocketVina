@@ -41,13 +41,13 @@ memory is retried with one engine less on that GPU. Each engine also keeps its l
 ## Completed results in host memory
 
 In Atlas runs the main thread records results while workers run engine calls. If recording falls behind,
-the queue holds one completed call per initial engine slot. Each worker can hold one more completed call
+the queue holds up to one completed call per initial engine slot. Each worker can hold one more completed call
 while waiting for space. The main thread can be recording one call at the same time. For example, with
 two initial slots this handoff holds at most five completed calls. The queue capacity stays the same if
 an engine slot retires after a GPU memory error.
 
-A full queue pauses workers before they start another call. Cancelling the run releases waiting workers
-and discards unrecorded results. Proteins already committed to the results directory remain available.
+Workers wait for space when they try to deliver a result to a full queue. Cancelling the run releases waiting
+workers and discards pending retries and unrecorded results. Proteins already committed remain available.
 
 The limit counts calls. Their sizes vary with the number of ligands and poses and the size of each output.
 Reduce `--ligands-per-call` to make individual batches smaller. Other stages also use host memory.

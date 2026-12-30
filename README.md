@@ -11,10 +11,15 @@
   <a href="https://colab.research.google.com/github/BIMSBbioinfo/PocketVina/blob/main/notebooks/quickstart_colab.ipynb"><img src="https://img.shields.io/badge/Google_Colab-Tutorial-F9AB00?style-for-the-badge&logo=googlecolab"/></a>
   <a href="https://colab.research.google.com/github/BIMSBbioinfo/PocketVina/blob/main/notebooks/atlas_colab.ipynb"><img src="https://img.shields.io/badge/Google_Colab-Atlas-F9AB00?style-for-the-badge&logo=googlecolab"/></a>
   <a href="https://zenodo.org/records/15733460"><img src="https://img.shields.io/badge/Zenodo-Dataset & Raw Results-1682D4?style-for-the-badge&logo=zenodo"/></a>
-  <a href="https://adoptium.net/"><img src="https://img.shields.io/badge/Java-17--25-007396?style-for-the-badge&logo=openjdk"/></a>
-  <a href="https://www.python.org/downloads/release/"><img src="https://img.shields.io/badge/Python-3.12+-3776AB?style-for-the-badge&logo=python"/></a>
+  <a href="https://adoptium.net/"><img src="https://img.shields.io/badge/Java-17--25-007396?logo=openjdk" alt="Java 17–25"/></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.12+-3776AB?logo=python" alt="Python 3.12+"/></a>
   <a href="https://www.khronos.org/opencl/"><img src="https://img.shields.io/badge/OpenCL-1.2%20%7C%203.0-4FC08D?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ3aGl0ZSIgc3Ryb2tlLXdpZHRoPSIxLjUiPjxyZWN0IHg9IjMiIHk9IjMiIHdpZHRoPSIxMCIgaGVpZ2h0PSIxMCIgcng9IjEuNSIvPjxwYXRoIGQ9Ik02IDB2M200LTN2M002IDEzdjNtNC0zdjNNMCA2aDNtLTMgNGgzbTEwLTRoM20tMyA0aDMiLz48cGF0aCBzdHJva2Utd2lkdGg9IjIiIGQ9Ik01LjUgNi41aDJtMSAwaDJtLTUgM2gybTEgMGgyIi8%2BPC9zdmc%2B" alt="OpenCL 1.2 and 3.0"/></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNiAxNiIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ3aGl0ZSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBzdHJva2Utd2lkdGg9IjEuNSIgZD0iTTggMXYxMy41TTQuNSAxNC41aDdNMiAzLjVoMTIiLz48cGF0aCBkPSJNLjUgOS41bDMtNiAzIDZtMyAwIDMtNiAzIDYiLz48cGF0aCBmaWxsPSJ3aGl0ZSIgZD0iTS41IDkuNWEzLjI1IDMuMjUgMCAwIDAgNiAwem05IDBhMy4yNSAzLjI1IDAgMCAwIDYgMHoiLz48L3N2Zz4=" alt="MIT License"/></a>
+</p>
+
+<p align="center">
+  <a href="https://bioinformatics.mdc-berlin.de/PocketVina/installation.html#linux-with-nvidia-or-amd"><img src="https://wsrv.nl/?url=https://img.shields.io/badge/Linux_x86__64-_-507600%3Flogo%3Dlinux%26logoColor%3Dwhite&amp;w=105&amp;h=20&amp;fit=cover&amp;a=left&amp;dpr=8&amp;output=png" width="105" alt="Linux x86_64"/><img src="https://wsrv.nl/?url=https://img.shields.io/badge/NVIDIA-507600%3Flogo%3Dnvidia%26logoColor%3Dwhite&amp;w=66&amp;h=20&amp;fit=cover&amp;a=right&amp;dpr=8&amp;output=png" width="66" alt="NVIDIA"/></a>
+  <a href="https://bioinformatics.mdc-berlin.de/PocketVina/installation.html#macbook-and-other-apple-silicon-macs"><img src="https://img.shields.io/badge/macOS_14+-Apple_silicon-303238?logo=apple&logoColor=white" alt="macOS 14+ on Apple silicon"/></a>
 </p>
 
 <p align="center">
@@ -40,18 +45,15 @@ PocketVina finds the pockets of each protein with P2Rank and docks every ligand 
 
 ## Installation
 
-Use Python 3.12–3.14.
-
 ```bash
 pip install pocketvina
 ```
 
-Starting with 0.5.0, the same command installs the native engine on Linux x86_64 and Apple silicon Macs
-(macOS 14+). Pip also installs Java 21 for P2Rank.
+PocketVina 0.5.0 requires Python 3.12 or later. On Linux x86_64 and Apple silicon Macs
+(macOS 14+), pip installs the native docking engine and Java 21 automatically.
 
-PocketVina selects the GPU automatically. Run `pocketvina setup gpu` to see which device it found.
-The [installation guide](https://bioinformatics.mdc-berlin.de/PocketVina/installation.html)
-covers drivers, GPU selection and testing a build before release.
+See the [installation guide](https://bioinformatics.mdc-berlin.de/PocketVina/installation.html)
+for GPU drivers and alternative installation methods.
 
 ## Citations
 
