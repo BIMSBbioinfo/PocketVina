@@ -124,3 +124,64 @@ def test_missing_required_column_in_one_part(tmp_path):
     with pytest.raises(pb.PoseBustersIntegrityError, match="pb_status") as exc:
         pb.read([good, bad], ["ligand_id"])
     assert exc.value.protein == "p" and exc.value.path == str(bad)
+
+
+def _validity_inputs(kind, values):
+    import numpy as np
+    import pandas as pd
+
+    rows = [dict(ROW, mode=i, pb_valid=v) for i, v in enumerate(values)]
+    if kind == "categorical":
+        return pd.DataFrame(rows).astype({"pb_valid": "category"})
+    if kind == "dictionary":
+        table = pa.Table.from_pylist(rows)
+        return table.set_column(table.schema.get_field_index("pb_valid"), "pb_valid",
+                                pa.array(values).dictionary_encode())
+    if kind == "pandas":
+        return pd.DataFrame(rows)
+    if kind == "numpy":
+        return {key: np.array([r[key] for r in rows]) for key in ROW}
+    return pa.Table.from_pylist(rows)
+
+
+@pytest.mark.parametrize("kind", ["numpy", "pandas", "arrow", "categorical", "dictionary"])
+@pytest.mark.parametrize("value", [2, -1, 0.5])
+def test_bad_flags_rejected_before_public_write(tmp_path, kind, value):
+    from pocketvina.io import write_table
+
+    path = tmp_path / "p.parquet"
+    write_table([ROW], SCHEMA, path)
+    original = path.read_bytes()
+    rows = _validity_inputs(kind, [1, value])
+    with pytest.raises(ValueError, match="pb_valid"):
+        write_table(rows, SCHEMA, path)
+    assert path.read_bytes() == original
+    with pytest.raises(pb.PoseBustersIntegrityError, match="invalid-record"):
+        pb.normalize(rows, SCHEMA, "p", path)
+
+
+@pytest.mark.parametrize("kind", ["numpy", "pandas", "arrow", "categorical", "dictionary"])
+def test_binary_flags_retain_declared_type(tmp_path, kind):
+    path = tmp_path / "p.parquet"
+    rows = _validity_inputs(kind, [1, 0])
+    tables.write_table(rows, SCHEMA, path)
+    for table in (pq.read_table(path), pb.normalize(rows, SCHEMA, "p", path)):
+        assert table.schema.equals(SCHEMA, check_metadata=True)
+        assert table["pb_valid"].to_pylist() == [True, False]
+
+
+def test_nullable_flags_retain_nulls(tmp_path):
+    import pandas as pd
+
+    path = tmp_path / "p.parquet"
+    rows = pd.DataFrame([dict(ROW, mode=i) for i in range(3)])
+    rows["pb_valid"] = pd.Series([1, 0, None], dtype="Int64")
+    tables.write_table(rows, SCHEMA, path)
+    for table in (pq.read_table(path), pb.normalize(rows, SCHEMA, "p", path)):
+        assert table["pb_valid"].to_pylist() == [True, False, None]
+
+
+@pytest.mark.parametrize("values", [[1, 0], [1.0, False]])
+def test_bare_numeric_lists_still_rejected(tmp_path, values):
+    with pytest.raises(ValueError, match="pb_valid"):
+        pb.normalize([dict(ROW, pb_valid=v) for v in values], SCHEMA, "p", tmp_path / "p.parquet")

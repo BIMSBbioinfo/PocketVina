@@ -75,10 +75,10 @@ Open [macOS wheel](https://github.com/BIMSBbioinfo/PocketVina/actions/workflows/
 [Ubuntu wheel](https://github.com/BIMSBbioinfo/PocketVina/actions/workflows/wheel-ubuntu.yml).
 Choose a successful run for the commit you want, download the corresponding `python-dist-macos` or
 `python-dist-linux` artifact and unzip it. From that folder, install the local wheel.
-For example, the Apple silicon build of 0.5.0 uses this command.
+For example, the Apple silicon build of 0.5.1 uses this command.
 
 ```bash
-pip install ./pocketvina-0.5.0-py3-none-macosx_14_0_arm64.whl
+pip install ./pocketvina-0.5.1-py3-none-macosx_14_0_arm64.whl
 ```
 
 For a different version or Linux, use the exact wheel filename.

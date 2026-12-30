@@ -148,6 +148,10 @@ PocketVina raises `PoseBustersIntegrityError` (a `ValueError`) with the protein,
 If a required column is missing, the error lists the missing names. Identical rows count once.
 See the [stored fields](output-format.md#posebusters).
 
+When writing a checks table with `pocketvina.io.write_table()`, use `True`, `False` or `None` for
+`pb_valid`. If a numeric array contains a value such as `2` or `0.5`, the writer raises `ValueError`
+and leaves the existing file unchanged.
+
 A read checks every row and column of the selected current files, even for a limited ranking or
 a page showing only the first few ligands. Stale and uncommitted parts are excluded. Reading
 does not modify the files. To inspect the original rows, use

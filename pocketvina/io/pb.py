@@ -1,7 +1,6 @@
 """One current PoseBusters record per pose, shared by readers and the atomic writer."""
 import glob
 import os
-from collections.abc import Mapping
 
 import pyarrow as pa
 
@@ -153,20 +152,12 @@ def normalize(rows, schema, owner, path, *, ligands=None):
     """Validate before publishing and retain the original schema metadata and first occurrence order."""
     import duckdb
 
-    table = tables.to_arrow(rows, schema)
-    # Arrow also treats every nonzero number as true. Validate the original array before
-    # duplicate detection, while keeping the declared schema for the returned table.
-    candidate = table
-    values = None
-    if isinstance(rows, pa.Table) and "pb_valid" in rows.column_names:
-        values = rows["pb_valid"]
-    elif isinstance(rows, Mapping):
-        values = rows.get("pb_valid")
-    if isinstance(values, (pa.Array, pa.ChunkedArray)) and not pa.types.is_boolean(values.type):
-        candidate = table.set_column(schema.get_field_index("pb_valid"), "pb_valid", values)
+    table = tables._to_arrow(rows, schema, keep_numeric_flags=True)
     with duckdb.connect() as con:
-        con.register("_candidate", candidate)
+        con.register("_candidate", table)
         raw = "SELECT *, ? AS _owner, 0 AS _part, row_number() OVER () - 1 AS _pos FROM _candidate"
         _collect(con, raw, [owner], [(owner, os.fspath(path))], [], ligands)
         positions = _arrow(con.sql("SELECT _pos FROM _pb_records ORDER BY _pos")).column(0)
+    if table.schema != schema:
+        table = table.cast(schema)
     return table if len(positions) == len(table) else table.take(positions)

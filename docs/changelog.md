@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.1 (unreleased)
+## 0.5.1
 
 ### Changed
 
@@ -10,12 +10,17 @@
 - [@enesmizrak](https://github.com/enesmizrak "Enes Mizrak") limited ranked queries before loading rows
   into pandas and restricted the results page to the checks it displays. CSV, SDF and PDBQT exports
   now process records in batches ([#43](https://github.com/BIMSBbioinfo/PocketVina/pull/43)).
+- The PyPI release workflow downloads the built packages with `actions/download-artifact` 8.0.2
+  ([#50](https://github.com/BIMSBbioinfo/PocketVina/pull/50)).
 
 ### Fixed
 
 - Pose reads and 3D views reject results that change during a forced reimport. PoseBusters reports
   missing required columns and invalid numeric validity flags. The protein load timeout also covers
-  waiting for a new worker to initialize before transferring a large input.
+  waiting for a new worker to initialize before transferring a large input
+  ([#52](https://github.com/BIMSBbioinfo/PocketVina/pull/52)).
+- `pocketvina.io.write_table()` rejects invalid numeric `pb_valid` values before replacing an
+  existing file. This also applies to pandas, NumPy and Arrow inputs.
 - Atlas releases partial outputs after worker errors, discards pending retries on cancellation
   and stops workers if Ctrl-C interrupts shutdown
   ([#44](https://github.com/BIMSBbioinfo/PocketVina/pull/44)).

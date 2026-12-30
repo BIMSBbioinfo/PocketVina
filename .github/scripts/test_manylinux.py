@@ -6,7 +6,7 @@ from pathlib import Path
 from check_manylinux import TARGET, check
 from package_linux import validate_input
 
-WHEEL = Path("dist/pocketvina-0.5.0-py3-none-linux_x86_64.whl")
+WHEEL = Path("dist/pocketvina-0.5.1-py3-none-linux_x86_64.whl")
 
 
 def report(**changes):
